@@ -51,6 +51,182 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36')
 
 
+# =========================================================
+# 主题（浅色 / 深色）
+# =========================================================
+APP_NAME = 'NeteaseMusicDownloader'
+
+PALETTES = {
+    'light': {
+        'bg': '#f3f4f6', 'panel': '#ffffff', 'head': '#e8eaee', 'field': '#ffffff',
+        'fg': '#1f2328', 'muted': '#6b7280', 'accent': '#0a6b3d',
+        'border': '#c6cbd4', 'btn': '#e9ebef', 'btn_hover': '#dde1e7',
+        'btn_press': '#cfd4dc', 'btn_dis': '#f0f1f3', 'tab': '#e4e7ec',
+        'trough': '#e2e5ea', 'bar': '#2f9e63', 'select': '#2f6fd0',
+        'selectfg': '#ffffff', 'status_bg': '#e9ebef',
+        'menu_bg': '#ffffff', 'menu_active': '#2f6fd0',
+    },
+    'dark': {
+        'bg': '#1c1d22', 'panel': '#25262d', 'head': '#2b2d35', 'field': '#2a2b33',
+        'fg': '#e7e9ef', 'muted': '#98a0b0', 'accent': '#5ce49a',
+        'border': '#3a3d49', 'btn': '#2e303a', 'btn_hover': '#3a3d49',
+        'btn_press': '#24262e', 'btn_dis': '#26272e', 'tab': '#24262d',
+        'trough': '#2a2c34', 'bar': '#3fbf7f', 'select': '#3b6fd4',
+        'selectfg': '#ffffff', 'status_bg': '#24262d',
+        'menu_bg': '#25262d', 'menu_active': '#3b6fd4',
+    },
+}
+
+
+def config_path():
+    base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    return os.path.join(base, APP_NAME, 'config.json')
+
+
+def load_config():
+    try:
+        with open(config_path(), 'r', encoding='utf-8') as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(**kw):
+    d = load_config()
+    d.update(kw)
+    try:
+        os.makedirs(os.path.dirname(config_path()), exist_ok=True)
+        with open(config_path(), 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def system_prefers_dark():
+    """跟随 Windows「应用」主题；读不到就按浅色处理"""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize')
+        val, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+        winreg.CloseKey(key)
+        return int(val) == 0
+    except Exception:
+        return False
+
+
+def _sc(style, name, **kw):
+    """设置 ttk 样式；个别 ttk 版本不认识的选项直接跳过"""
+    try:
+        style.configure(name, **kw)
+    except Exception:
+        pass
+
+
+def _sm(style, name, **kw):
+    try:
+        style.map(name, **kw)
+    except Exception:
+        pass
+
+
+def apply_theme(root, style, dark, menus=()):
+    """把 clam 主题染成浅色 / 深色；ttk 控件自动生效，tk.Menu 要逐个改"""
+    c = PALETTES['dark' if dark else 'light']
+    try:
+        style.theme_use('clam')
+    except Exception:
+        pass
+
+    root.configure(bg=c['bg'])
+    root.option_add('*TCombobox*Listbox.background', c['field'])
+    root.option_add('*TCombobox*Listbox.foreground', c['fg'])
+    root.option_add('*TCombobox*Listbox.selectBackground', c['select'])
+    root.option_add('*TCombobox*Listbox.selectForeground', c['selectfg'])
+
+    _sc(style, '.', background=c['bg'], foreground=c['fg'],
+        fieldbackground=c['field'], bordercolor=c['border'],
+        lightcolor=c['bg'], darkcolor=c['bg'], troughcolor=c['trough'],
+        focuscolor=c['accent'], selectbackground=c['select'],
+        selectforeground=c['selectfg'], insertcolor=c['fg'])
+
+    _sc(style, 'TFrame', background=c['bg'])
+    _sc(style, 'TLabelframe', background=c['bg'], bordercolor=c['border'])
+    _sc(style, 'TLabelframe.Label', background=c['bg'], foreground=c['fg'])
+    _sc(style, 'TLabel', background=c['bg'], foreground=c['fg'])
+    _sc(style, 'Muted.TLabel', background=c['bg'], foreground=c['muted'])
+    _sc(style, 'Accent.TLabel', background=c['bg'], foreground=c['accent'])
+    _sc(style, 'Status.TLabel', background=c['status_bg'], foreground=c['fg'])
+
+    _sc(style, 'TButton', background=c['btn'], foreground=c['fg'],
+        bordercolor=c['border'], focuscolor=c['btn'], padding=(8, 4))
+    _sm(style, 'TButton',
+        background=[('disabled', c['btn_dis']), ('pressed', c['btn_press']),
+                    ('active', c['btn_hover'])],
+        foreground=[('disabled', c['muted'])])
+
+    _sc(style, 'TCheckbutton', background=c['bg'], foreground=c['fg'],
+        indicatorbackground=c['field'], indicatorforeground=c['accent'])
+    _sm(style, 'TCheckbutton',
+        background=[('active', c['bg'])],
+        indicatorbackground=[('selected', c['accent']), ('!selected', c['field'])])
+
+    _sc(style, 'TEntry', fieldbackground=c['field'], foreground=c['fg'],
+        bordercolor=c['border'], lightcolor=c['field'], darkcolor=c['field'])
+    _sm(style, 'TEntry', fieldbackground=[('readonly', c['field'])])
+
+    _sc(style, 'TCombobox', fieldbackground=c['field'], background=c['btn'],
+        foreground=c['fg'], arrowcolor=c['fg'], bordercolor=c['border'],
+        lightcolor=c['field'], darkcolor=c['field'])
+    _sm(style, 'TCombobox',
+        fieldbackground=[('readonly', c['field'])],
+        foreground=[('readonly', c['fg'])],
+        background=[('readonly', c['btn'])],
+        selectbackground=[('readonly', c['field'])],
+        selectforeground=[('readonly', c['fg'])])
+
+    _sc(style, 'TSpinbox', fieldbackground=c['field'], background=c['btn'],
+        foreground=c['fg'], arrowcolor=c['fg'], bordercolor=c['border'])
+
+    _sc(style, 'TNotebook', background=c['bg'], bordercolor=c['border'])
+    _sc(style, 'TNotebook.Tab', background=c['tab'], foreground=c['muted'],
+        bordercolor=c['border'], padding=(14, 6))
+    _sm(style, 'TNotebook.Tab',
+        background=[('selected', c['panel']), ('active', c['btn_hover'])],
+        foreground=[('selected', c['fg'])])
+
+    _sc(style, 'Treeview', background=c['panel'], fieldbackground=c['panel'],
+        foreground=c['fg'], bordercolor=c['border'], rowheight=24)
+    _sm(style, 'Treeview', background=[('selected', c['select'])],
+        foreground=[('selected', c['selectfg'])])
+    _sc(style, 'Treeview.Heading', background=c['head'], foreground=c['fg'],
+        bordercolor=c['border'], relief='flat')
+    _sm(style, 'Treeview.Heading', background=[('active', c['btn_hover'])])
+
+    _sc(style, 'Vertical.TScrollbar', background=c['btn'], troughcolor=c['bg'],
+        bordercolor=c['border'], arrowcolor=c['fg'])
+    _sm(style, 'Vertical.TScrollbar', background=[('active', c['btn_hover'])])
+    _sc(style, 'Horizontal.TProgressbar', background=c['bar'],
+        troughcolor=c['trough'], bordercolor=c['border'],
+        lightcolor=c['bar'], darkcolor=c['bar'])
+    _sc(style, 'TScale', background=c['bg'], troughcolor=c['trough'],
+        bordercolor=c['border'])
+    _sc(style, 'Horizontal.TScale', background=c['bg'], troughcolor=c['trough'])
+
+    for m in menus:
+        try:
+            m.configure(bg=c['menu_bg'], fg=c['fg'],
+                        activebackground=c['menu_active'],
+                        activeforeground=c['selectfg'],
+                        bd=0, relief='flat')
+        except Exception:
+            pass
+
+
 def _duration_of(path):
     """用 mutagen 读总时长（秒），失败返回 0"""
     if not _MutagenFile:
@@ -198,9 +374,9 @@ class SimpleDownloaderGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("网易云音乐下载器")
-        # 高度 740：680 时试听条会把状态栏/进度条挤成 1 像素
-        self.root.geometry("820x740")
-        self.root.minsize(700, 660)
+        # 初始高度要同时容下：搜索结果 / 下载列表 / 设置 / 试听 / 按钮 / 进度条 / 状态栏
+        self.root.geometry("880x820")
+        self.root.minsize(720, 700)
 
         self.events = queue.Queue()
         self.is_downloading = False
@@ -210,8 +386,15 @@ class SimpleDownloaderGUI:
         self.next_uid = 0
         self.worker = None
         self.player = PreviewPlayer()
+        self._pump_job = None
+
+        # 主题：记住上次选择，第一次运行跟随 Windows 设置
+        cfg = load_config()
+        self.dark = bool(cfg.get('dark')) if 'dark' in cfg else system_prefers_dark()
+        self.style = ttk.Style(self.root)
 
         self.setup_ui()
+        self.apply_current_theme()
         self.pump_events()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -235,13 +418,16 @@ class SimpleDownloaderGUI:
         self.search_entry.bind('<Return>', lambda e: self.do_search())
         ttk.Button(sbar, text="搜索", command=self.do_search).pack(side=tk.LEFT, padx=2)
         ttk.Button(sbar, text="清空", command=lambda: self.search_entry.delete(0, tk.END)).pack(side=tk.LEFT)
+        self.theme_btn = ttk.Button(
+            sbar, text=self._theme_btn_text(), width=8, command=self.toggle_theme)
+        self.theme_btn.pack(side=tk.LEFT, padx=(10, 0))
 
         rres = ttk.LabelFrame(self.tab_search, text="搜索结果（双击添加到下载列表 / 可多选）", padding=4)
         rres.pack(fill=tk.BOTH, expand=True)
 
         self.result_tree = ttk.Treeview(
             rres, columns=('title', 'artist', 'album', 'duration'),
-            show='headings', height=8, selectmode='extended')
+            show='headings', height=6, selectmode='extended')
         for c, t, w, a in (('title', '歌名', 240, tk.W),
                            ('artist', '歌手', 160, tk.W),
                            ('album', '专辑', 200, tk.W),
@@ -275,7 +461,7 @@ class SimpleDownloaderGUI:
         self.url_entry.bind('<Return>', lambda e: self.add_song())
         ttk.Button(mbar, text="添加", command=self.add_song).pack(side=tk.LEFT, padx=2)
         ttk.Button(mbar, text="粘贴", command=self.paste_url).pack(side=tk.LEFT, padx=2)
-        ttk.Label(self.tab_manual, foreground='gray',
+        ttk.Label(self.tab_manual, style='Muted.TLabel',
                   text="支持：纯数字ID、music.163.com/song?id=xxx、y.music.163.com 分享链接；可一次粘贴多行批量添加").pack(anchor='w')
 
         # ---------- 中部：下载列表 ----------
@@ -284,7 +470,7 @@ class SimpleDownloaderGUI:
 
         cols = ('id', 'title', 'artist', 'status', 'progress')
         self.tree = ttk.Treeview(lf, columns=cols, show='headings',
-                                 height=9, selectmode='extended')
+                                 height=7, selectmode='extended')
         for c, t, w, a in (('id', 'ID', 90, tk.CENTER),
                            ('title', '歌名', 230, tk.W),
                            ('artist', '歌手', 150, tk.W),
@@ -364,7 +550,7 @@ class SimpleDownloaderGUI:
 
         self.preview_var = tk.StringVar(value="试听: —")
         ttk.Label(prow, textvariable=self.preview_var,
-                  foreground='#0a6b3d').pack(side=tk.LEFT, padx=12)
+                  style='Accent.TLabel').pack(side=tk.LEFT, padx=12)
 
         # 第四行：按钮 —— 右侧对齐（右下角）
         btns = ttk.Frame(bottom)
@@ -384,8 +570,32 @@ class SimpleDownloaderGUI:
 
         # 状态栏
         self.status_var = tk.StringVar(value="就绪 — 搜索歌名或粘贴链接添加歌曲，然后点「一键开始下载」")
-        ttk.Label(self.root, textvariable=self.status_var, relief=tk.SUNKEN,
-                  anchor=tk.W, padding=(6, 2)).pack(fill=tk.X, side=tk.BOTTOM)
+        ttk.Label(self.root, textvariable=self.status_var, style='Status.TLabel',
+                  anchor=tk.W, padding=(8, 3)).pack(fill=tk.X, side=tk.BOTTOM)
+
+        # 让下载列表最后分配空间：窗口再小也只压缩列表，不挤掉底部按钮/进度条/状态栏
+        lf.pack_forget()
+        lf.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+    # =========================================================
+    # 主题切换
+    # =========================================================
+    def _theme_btn_text(self):
+        return "☀ 浅色" if self.dark else "🌙 深色"
+
+    def apply_current_theme(self):
+        apply_theme(self.root, self.style, self.dark,
+                    menus=(self.result_menu, self.ctx))
+        try:
+            self.theme_btn.config(text=self._theme_btn_text())
+        except Exception:
+            pass
+
+    def toggle_theme(self):
+        self.dark = not self.dark
+        self.apply_current_theme()
+        save_config(dark=self.dark)
+        self.status_var.set("已切换到深色模式" if self.dark else "已切换到浅色模式")
 
     # =========================================================
     # 搜索
@@ -968,7 +1178,7 @@ class SimpleDownloaderGUI:
             pass
         self._update_preview_label()
         try:
-            self.root.after(100, self.pump_events)
+            self._pump_job = self.root.after(100, self.pump_events)
         except tk.TclError:
             pass        # 窗口已关闭
 
@@ -1004,6 +1214,13 @@ class SimpleDownloaderGUI:
             self.events.put(('cleanup_done', -1, str(e)))
 
     def _on_close(self):
+        # 先停掉事件泵的定时回调，避免关窗后回调再触发报错
+        try:
+            if self._pump_job is not None:
+                self.root.after_cancel(self._pump_job)
+                self._pump_job = None
+        except Exception:
+            pass
         try:
             self.player.stop()
         except Exception:
@@ -1013,10 +1230,6 @@ class SimpleDownloaderGUI:
 
 def main():
     root = tk.Tk()
-    try:
-        ttk.Style().theme_use('vista' if sys.platform == 'win32' else 'clam')
-    except Exception:
-        pass
     SimpleDownloaderGUI(root)
     root.mainloop()
 
