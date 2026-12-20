@@ -27,7 +27,7 @@
    - 原因：个人开发者未购买代码签名证书，属于正常提示，不是病毒。
 3. 首次启动会**自动跟随 Windows 的深浅色设置**：系统是深色模式就显示深色界面，反之浅色。
 
-![深色模式](assets/theme-dark.png)
+![深色模式](https://raw.githubusercontent.com/vcode114-ux/netease-music-downloader/main/assets/theme-dark.png)
 
 ---
 
@@ -124,7 +124,7 @@ downloads/
 
 主题选择保存在 `%APPDATA%\NeteaseMusicDownloader\config.json`（删掉该文件即恢复「跟随系统」）。
 
-![浅色模式](assets/theme-light.png)
+![浅色模式](https://raw.githubusercontent.com/vcode114-ux/netease-music-downloader/main/assets/theme-light.png)
 
 ---
 
