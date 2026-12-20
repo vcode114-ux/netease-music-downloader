@@ -521,7 +521,7 @@ class SimpleDownloaderGUI:
                         variable=self.meta_var).pack(side=tk.LEFT, padx=(0, 12))
 
         self.sublyric_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts, text="合并翻译歌词",
+        ttk.Checkbutton(opts, text="翻译另起一行",
                         variable=self.sublyric_var).pack(side=tk.LEFT, padx=(0, 12))
 
         ttk.Label(opts, text="并发:").pack(side=tk.LEFT)

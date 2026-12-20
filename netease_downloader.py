@@ -51,6 +51,150 @@ AUDIO_EXTS = ('.mp3', '.flac', '.m4a', '.aac', '.wav', '.ogg')
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
 
 
+# ---------------- LRC 双语歌词处理 ----------------
+_LRC_TIME_RE = re.compile(r'\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]')
+_CJK_RE = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]')
+_OLD_SUB_HEADER = '=== 翻译歌词 ==='
+
+
+def _lrc_ts_to_ms(minutes, seconds, frac):
+    ms = int((frac.ljust(3, '0'))[:3]) if frac else 0
+    return (int(minutes) * 60 + int(seconds)) * 1000 + ms
+
+
+def _norm_text(text):
+    return re.sub(r'\s+', ' ', (text or '')).strip()
+
+
+def parse_lrc(text):
+    """解析 LRC 文本，返回 (meta_lines, entries)。
+
+    entries 为 [(毫秒时间戳, 原始时间标签, 歌词文本), ...]（保持文件顺序）；
+    meta_lines 为不带时间标签的元数据行（[ti:]/[ar:]/[by:] 等）。
+    """
+    meta, entries = [], []
+    for raw in (text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        line = raw.lstrip('\ufeff').strip()
+        if not line:
+            continue
+        tags = list(_LRC_TIME_RE.finditer(line))
+        if not tags:
+            if line != _OLD_SUB_HEADER:
+                meta.append(line)
+            continue
+        text_part = _LRC_TIME_RE.sub('', line).strip()
+        for m in tags:
+            ms = _lrc_ts_to_ms(m.group(1), m.group(2), m.group(3))
+            entries.append((ms, m.group(0), text_part))
+    return meta, entries
+
+
+def split_bracket_translation(text):
+    """拆分「原文 (翻译)」行尾的括号翻译。
+
+    qijieya 的 LRC 把翻译直接跟在原文后面的括号里，例如：
+        Hello, hello (你好 你好)
+    返回 (原文, 翻译)；括号里不是翻译（如 (oh)、(The Kid LAROI)）或
+    没有括号时原样返回 (text, '')。
+    """
+    s = (text or '').rstrip()
+    if not s or s[-1] not in ')）':
+        return s, ''
+    depth, start, groups = 0, -1, []
+    for i, ch in enumerate(s):
+        if ch in '（(':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch in '）)':
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    groups.append((start, i))
+                    start = -1
+    if depth != 0 or not groups:
+        return s, ''
+    gs, ge = groups[-1]
+    if ge != len(s) - 1 or gs == 0:
+        return s, ''
+    before = s[:gs]
+    # 括号前必须是空白（或紧跟另一个括号组，如 "(oh) (翻译)"）
+    if before and not (before[-1].isspace() or before[-1] in ')）'):
+        return s, ''
+    inner = s[gs + 1:ge].strip()
+    if not inner or not _CJK_RE.search(inner):
+        return s, ''
+    return before.rstrip(), inner
+
+
+def build_bilingual_lyric(raw_lrc, clean_lrc='', sub_lrc='', include_translation=True):
+    """生成干净的 LRC 歌词。
+
+    - 原文：优先用 clean_lrc（保罗 API 返回的不含括号翻译的原文）；
+      没有时从 raw_lrc 中拆掉行尾括号翻译作为原文。
+    - 翻译：优先用 sub_lrc（带时间戳的翻译歌词），缺失时回退到
+      raw_lrc 括号里拆出来的翻译。
+    - include_translation=True 时，每句翻译单独占一行、与原文使用同一
+      时间戳（播放器会把两行同时显示）；False 时只保留原文。
+    - 不再输出括号内翻译，也不再在末尾重复追加「=== 翻译歌词 ===」整段。
+    """
+    raw_meta, raw_entries = parse_lrc(raw_lrc)
+    clean_meta, clean_entries = parse_lrc(clean_lrc)
+    _, sub_entries = parse_lrc(sub_lrc)
+
+    # 从 qijieya 原始歌词中拆出括号翻译，并得到去掉翻译的原文
+    paren_tr = {}
+    stripped_entries = []
+    for ms, tag, text in raw_entries:
+        if text:
+            orig, trans = split_bracket_translation(text)
+            if trans:
+                paren_tr.setdefault(ms, trans)
+                text = orig
+        stripped_entries.append((ms, tag, text))
+
+    originals = clean_entries if clean_entries else stripped_entries
+    if not originals:
+        plain = (raw_lrc or '').replace('\r\n', '\n').strip()
+        return plain + '\n' if plain else ''
+
+    orig_keys = sorted({ms for ms, _, _ in originals})
+    orig_key_set = set(orig_keys)
+
+    def match_ts(ms):
+        """把翻译的时间戳对齐到最近的原文时间戳（容忍几毫秒误差）。"""
+        if ms in orig_key_set:
+            return ms
+        near = [k for k in orig_keys if abs(k - ms) <= 100]
+        return min(near, key=lambda k: abs(k - ms)) if len(near) == 1 else None
+
+    # 翻译表：sub_lyric 优先，同一时间点再用括号翻译兜底
+    tr_map = {}
+    for ms, _tag, text in sub_entries:
+        t = (text or '').strip()
+        if not t:
+            continue
+        key = match_ts(ms)
+        if key is not None:
+            tr_map.setdefault(key, t)
+    for ms, t in paren_tr.items():
+        key = match_ts(ms)
+        if key is not None:
+            tr_map.setdefault(key, t.strip())
+
+    meta = raw_meta or clean_meta
+    out = list(meta)
+    for ms, tag, text in originals:
+        out.append(f'{tag}{text}' if text else tag)
+        if not include_translation:
+            continue
+        tr = tr_map.get(ms, '')
+        if not tr or _norm_text(tr) == _norm_text(text):
+            continue
+        out.append(f'{tag}{tr}')
+    return '\n'.join(out) + '\n'
+
+
 class NeteaseDownloader:
     API_BASE = "https://api.qijieya.cn/meting/"
     # 专辑名 / 翻译歌词 / 封面备用图：qijieya 不提供这几个字段，用 paugram 补充（尽力而为）
@@ -180,7 +324,8 @@ class NeteaseDownloader:
 
         返回 info dict：
           title / artist / album / link(音频直链) / cover(qijieya封面)
-          cover_fallback(备用封面) / lyric(LRC文本) / sub_lyric(翻译歌词)
+          cover_fallback(备用封面) / lyric(qijieya原始LRC) /
+          clean_lyric(paugram无括号原文) / sub_lyric(翻译歌词)
         获取失败返回 None。
         """
         try:
@@ -205,6 +350,7 @@ class NeteaseDownloader:
             'cover': item.get('pic') or '',
             'cover_fallback': '',
             'lyric': '',
+            'clean_lyric': '',
             'sub_lyric': '',
             'source': 'qijieya',
         }
@@ -226,6 +372,8 @@ class NeteaseDownloader:
             d = r.json() or {}
             if d.get('album'):
                 info['album'] = d['album']
+            if d.get('lyric'):
+                info['clean_lyric'] = d['lyric']
             if d.get('sub_lyric'):
                 info['sub_lyric'] = d['sub_lyric']
             if d.get('cover'):
@@ -483,11 +631,13 @@ class NeteaseDownloader:
                     cover_path = tmp_cover
                     break
 
-        # 歌词
-        lyric_text = info.get('lyric') or ''
-        sub_lyric = info.get('sub_lyric') or ''
-        if self.include_sub_lyric and sub_lyric:
-            lyric_text = lyric_text.rstrip() + '\n\n=== 翻译歌词 ===\n' + sub_lyric
+        # 歌词：原文不带括号翻译；翻译另起一行、同时间戳；不再重复附加翻译段
+        lyric_text = build_bilingual_lyric(
+            info.get('lyric') or '',
+            info.get('clean_lyric') or '',
+            info.get('sub_lyric') or '',
+            include_translation=self.include_sub_lyric,
+        )
 
         lyric_path = folder / f"{base}.lrc"
         st('保存歌词')
@@ -612,7 +762,8 @@ def main():
     parser.add_argument('-q', '--quality', default='128k',
                         choices=['128k', '192k', '320k', 'flac'], help='音质')
     parser.add_argument('--no-metadata', action='store_true', help='不写入音频元数据')
-    parser.add_argument('--no-sub-lyric', action='store_true', help='不合并翻译歌词')
+    parser.add_argument('--no-sub-lyric', action='store_true',
+                        help='不输出翻译歌词，只保留原文（原文同样不带括号翻译）')
     parser.add_argument('--cleanup', action='store_true',
                         help='清理下载目录中下成网页的坏音频文件')
     args = parser.parse_args()
