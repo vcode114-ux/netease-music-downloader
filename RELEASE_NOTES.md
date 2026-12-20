@@ -6,7 +6,7 @@
 
 ### 下载
 - **NeteaseMusicDownloader-v1.0.0-win64.exe**：Windows 64 位免安装单文件版，仅含 SimpleGUI，双击即用，无需安装 Python。
-- **TUTORIAL-v1.0.0.md**：图文教程，随发行版附带；也可在仓库直接阅读 [TUTORIAL.md](https://github.com/vcode114-ux/netease-music-downloader/blob/main/TUTORIAL.md)。
+- **GUIDE-v1.0.0.md**：图文教程，随发行版附带；也可在仓库直接阅读 [TUTORIAL.md](https://github.com/vcode114-ux/netease-music-downloader/blob/main/TUTORIAL.md)。
 
 ### 新增
 - 🌙 **深色模式**：搜索栏右侧一键切换深色 / 浅色，重启记住选择；首次启动跟随 Windows 深浅色设置。

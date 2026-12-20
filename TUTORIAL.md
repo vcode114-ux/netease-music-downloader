@@ -13,7 +13,7 @@
 | 文件 | 说明 |
 |------|------|
 | `NeteaseMusicDownloader-v1.0.0-win64.exe` | **Windows 免安装单文件版**（仅含 SimpleGUI，双击即用，无需装 Python） |
-| `TUTORIAL-v1.0.0.md` | 就是本文档（仓库内为 `TUTORIAL.md`），随发行版附带 |
+| `GUIDE-v1.0.0.md` | 就是本文档（仓库内为 `TUTORIAL.md`），随发行版附带 |
 
 系统要求：Windows 10 / 11（64 位）。需要能访问 `api.qijieya.cn`（主数据源）。
 
