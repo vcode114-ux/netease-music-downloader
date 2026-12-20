@@ -1,0 +1,1025 @@
+#!/usr/bin/env python3
+"""
+网易云音乐下载工具 - 简易交互版GUI（数据源：祈杰 Meting-API，支持网易云VIP歌曲）
+功能：
+  - 搜索歌名 / 手动粘贴链接 添加歌曲
+  - 多线程批量下载，一键开始/停止
+  - 每首歌独立文件夹，音乐/封面/歌词统一文件名
+  - 可选写入音频元数据（封面、歌词、标题、歌手、专辑）
+  - 可选音质（128k / 192k / 320k / FLAC无损）
+  - 试听：搜索结果 / 下载列表一键试听（本地文件优先，在线取回次之），暂停/停止/音量
+  - 内容校验 + 一键清理坏文件
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import threading
+import queue
+import os
+import sys
+import json
+import time
+import shutil
+import hashlib
+import tempfile
+import urllib.request
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+
+from netease_downloader import NeteaseDownloader
+
+try:
+    import miniaudio
+    _HAS_MINIAUDIO = True
+except Exception:
+    miniaudio = None
+    _HAS_MINIAUDIO = False
+
+try:
+    from mutagen import File as _MutagenFile
+except Exception:
+    _MutagenFile = None
+
+QUALITY_LABELS = [
+    ("128k（标准）", "128k"),
+    ("192k（较高）", "192k"),
+    ("320k（高品质）", "320k"),
+    ("无损（FLAC）", "flac"),
+]
+
+UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+      'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36')
+
+
+def _duration_of(path):
+    """用 mutagen 读总时长（秒），失败返回 0"""
+    if not _MutagenFile:
+        return 0.0
+    try:
+        mf = _MutagenFile(path)
+        if mf is not None and mf.info is not None:
+            return float(mf.info.length or 0)
+    except Exception:
+        pass
+    return 0.0
+
+
+class PreviewPlayer:
+    """内嵌试听（miniaudio）
+
+    miniaudio 的 Windows 文件名处理不认中文路径（中文父目录报 MA_DOES_NOT_EXIST），
+    所以所有要播放的文件都先中转到 %TEMP%\\nm_preview 下的纯 ASCII 文件名。
+    暂停用「输出静音、不推进解码」实现，进度帧数停在原地。
+    """
+    SAMPLE_RATE = 44100
+
+    def __init__(self):
+        self.cache_dir = os.path.join(tempfile.gettempdir(), 'nm_preview')
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+        except Exception:
+            pass
+        self.dev = None
+        self.state = 'idle'          # idle | playing | paused
+        self.label = ''
+        self.frames = 0              # 已播放帧
+        self.total_frames = 0
+        self.ended = False
+        self._paused = False
+        self.volume = 0.8
+        # 进度用墙钟累计：设备启动时会预填缓冲（一次性多拉几百毫秒），
+        # 直接数帧会让进度一开始就快 0.8s 左右
+        self._pos_base = 0.0
+        self._anchor = None
+
+    # ---------- 播放控制 ----------
+    def play(self, path, label='', total=0.0):
+        """播放一个 ASCII 路径的音频；不可用时抛异常，由调用方回退外部播放器"""
+        if not _HAS_MINIAUDIO:
+            raise RuntimeError('miniaudio 未安装')
+        if self.dev is None:
+            self.dev = miniaudio.PlaybackDevice(sample_rate=self.SAMPLE_RATE)
+            try:
+                self.dev.set_master_volume(self.volume)
+            except Exception:
+                pass
+        gen = self._make_gen(path)
+        try:
+            self.dev.stop()
+        except Exception:
+            pass
+        self.frames = 0
+        self.total_frames = int(total * self.SAMPLE_RATE) if total else 0
+        self.ended = False
+        self._paused = False
+        self.label = label
+        self.state = 'playing'
+        self._pos_base = 0.0
+        self._anchor = time.time()
+        self.dev.start(gen)
+
+    def stop(self):
+        if self.dev is not None:
+            try:
+                self.dev.stop()
+            except Exception:
+                pass
+        self.state = 'idle'
+        self.label = ''
+        self.frames = 0
+        self.total_frames = 0
+        self.ended = False
+        self._paused = False
+        self._pos_base = 0.0
+        self._anchor = None
+
+    def toggle_pause(self):
+        if self.state == 'playing':
+            self._pos_base = self.position()
+            self._anchor = None
+            self._paused = True
+            self.state = 'paused'
+        elif self.state == 'paused':
+            self._paused = False
+            self.state = 'playing'
+            self._anchor = time.time()
+
+    def set_volume(self, v):
+        self.volume = max(0.0, min(1.0, float(v)))
+        if self.dev is not None:
+            try:
+                self.dev.set_master_volume(self.volume)
+            except Exception:
+                pass
+
+    def position(self):
+        pos = self._pos_base
+        if self._anchor is not None and not self.ended:
+            pos += time.time() - self._anchor
+        total = self.total()
+        if total and pos > total:
+            pos = total
+        return pos
+
+    def _mark_ended(self):
+        if self._anchor is not None:
+            self._pos_base += time.time() - self._anchor
+            self._anchor = None
+        self.ended = True
+
+    def total(self):
+        return self.total_frames / float(self.SAMPLE_RATE) if self.total_frames else 0.0
+
+    def _make_gen(self, path):
+        def gen():
+            inner = miniaudio.stream_file(path, frames_to_read=1024)
+            next(inner)                       # 预热，之后才能 send(帧数)
+            n = None
+            while True:
+                if self._paused or self.ended:
+                    # 暂停/播完：输出静音，不推进解码，进度停在原地
+                    nf = n or 1024
+                    n = yield b'\x00' * (nf * 4)
+                    continue
+                try:
+                    chunk = next(inner) if n is None else inner.send(n)
+                except StopIteration:
+                    self._mark_ended()
+                    continue
+                self.frames += len(chunk) // 2   # s16 立体声：2 样本/帧
+                n = yield chunk
+
+        g = gen()
+        next(g)
+        return g
+
+
+class SimpleDownloaderGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("网易云音乐下载器")
+        # 高度 740：680 时试听条会把状态栏/进度条挤成 1 像素
+        self.root.geometry("820x740")
+        self.root.minsize(700, 660)
+
+        self.events = queue.Queue()
+        self.is_downloading = False
+        self.stop_event = threading.Event()
+        self.search_results = []
+        self.rows = {}          # uid -> {"id","title","artist","status","progress"}
+        self.next_uid = 0
+        self.worker = None
+        self.player = PreviewPlayer()
+
+        self.setup_ui()
+        self.pump_events()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # =========================================================
+    # UI
+    # =========================================================
+    def setup_ui(self):
+        # ---------- 上部：搜索 / 手动添加 ----------
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=False, padx=6, pady=(6, 0))
+
+        # --- Tab 搜索 ---
+        self.tab_search = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.tab_search, text="🔍 搜索歌名")
+
+        sbar = ttk.Frame(self.tab_search)
+        sbar.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(sbar, text="歌名 / 歌手:").pack(side=tk.LEFT)
+        self.search_entry = ttk.Entry(sbar)
+        self.search_entry.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        self.search_entry.bind('<Return>', lambda e: self.do_search())
+        ttk.Button(sbar, text="搜索", command=self.do_search).pack(side=tk.LEFT, padx=2)
+        ttk.Button(sbar, text="清空", command=lambda: self.search_entry.delete(0, tk.END)).pack(side=tk.LEFT)
+
+        rres = ttk.LabelFrame(self.tab_search, text="搜索结果（双击添加到下载列表 / 可多选）", padding=4)
+        rres.pack(fill=tk.BOTH, expand=True)
+
+        self.result_tree = ttk.Treeview(
+            rres, columns=('title', 'artist', 'album', 'duration'),
+            show='headings', height=8, selectmode='extended')
+        for c, t, w, a in (('title', '歌名', 240, tk.W),
+                           ('artist', '歌手', 160, tk.W),
+                           ('album', '专辑', 200, tk.W),
+                           ('duration', '时长', 70, tk.CENTER)):
+            self.result_tree.heading(c, text=t)
+            self.result_tree.column(c, width=w, anchor=a)
+        self.result_tree.pack(fill=tk.BOTH, expand=True, side=tk.LEFT)
+        rs = ttk.Scrollbar(rres, orient=tk.VERTICAL, command=self.result_tree.yview)
+        rs.pack(side=tk.RIGHT, fill=tk.Y)
+        self.result_tree.configure(yscrollcommand=rs.set)
+        self.result_tree.bind('<Double-1>', lambda e: self.add_from_search())
+
+        self.result_menu = tk.Menu(self.root, tearoff=0)
+        self.result_menu.add_command(label="▶ 试听", command=self.preview_search)
+        self.result_menu.add_separator()
+        self.result_menu.add_command(label="添加到下载列表", command=self.add_from_search)
+        self.result_menu.add_command(label="复制歌曲链接", command=self.copy_song_link)
+        self.result_tree.bind('<Button-3>', self.show_result_menu)
+
+        ttk.Button(self.tab_search, text="＋ 添加选中到下载列表（不切页）",
+                   command=self.add_from_search).pack(pady=6)
+
+        # --- Tab 手动添加 ---
+        self.tab_manual = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.tab_manual, text="➕ 手动添加")
+        mbar = ttk.Frame(self.tab_manual)
+        mbar.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(mbar, text="歌曲ID / 链接:").pack(side=tk.LEFT)
+        self.url_entry = ttk.Entry(mbar)
+        self.url_entry.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        self.url_entry.bind('<Return>', lambda e: self.add_song())
+        ttk.Button(mbar, text="添加", command=self.add_song).pack(side=tk.LEFT, padx=2)
+        ttk.Button(mbar, text="粘贴", command=self.paste_url).pack(side=tk.LEFT, padx=2)
+        ttk.Label(self.tab_manual, foreground='gray',
+                  text="支持：纯数字ID、music.163.com/song?id=xxx、y.music.163.com 分享链接；可一次粘贴多行批量添加").pack(anchor='w')
+
+        # ---------- 中部：下载列表 ----------
+        lf = ttk.LabelFrame(self.root, text="下载列表", padding=4)
+        lf.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        cols = ('id', 'title', 'artist', 'status', 'progress')
+        self.tree = ttk.Treeview(lf, columns=cols, show='headings',
+                                 height=9, selectmode='extended')
+        for c, t, w, a in (('id', 'ID', 90, tk.CENTER),
+                           ('title', '歌名', 230, tk.W),
+                           ('artist', '歌手', 150, tk.W),
+                           ('status', '状态', 190, tk.W),
+                           ('progress', '进度', 70, tk.CENTER)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=a)
+        self.tree.pack(fill=tk.BOTH, expand=True, side=tk.LEFT)
+        ts = ttk.Scrollbar(lf, orient=tk.VERTICAL, command=self.tree.yview)
+        ts.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.configure(yscrollcommand=ts.set)
+
+        self.ctx = tk.Menu(self.root, tearoff=0)
+        self.ctx.add_command(label="▶ 试听（本地优先）", command=self.preview_list)
+        self.ctx.add_separator()
+        self.ctx.add_command(label="下载选中", command=self.start_selected)
+        self.ctx.add_command(label="重置为待下载", command=self.reset_selected)
+        self.ctx.add_separator()
+        self.ctx.add_command(label="删除选中", command=self.remove_selected)
+        self.ctx.add_command(label="清空列表", command=self.clear_list)
+        self.tree.bind('<Button-3>', self.show_ctx)
+        self.tree.bind('<Delete>', lambda e: self.remove_selected())
+
+        # ---------- 底部控制区 ----------
+        bottom = ttk.Frame(self.root, padding=(6, 0, 6, 6))
+        bottom.pack(fill=tk.X)
+
+        # 第一行：保存目录
+        row1 = ttk.Frame(bottom)
+        row1.pack(fill=tk.X, pady=2)
+        ttk.Label(row1, text="保存到:", width=7).pack(side=tk.LEFT)
+        self.output_dir = tk.StringVar(value=os.path.abspath("downloads"))
+        ttk.Entry(row1, textvariable=self.output_dir).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        ttk.Button(row1, text="浏览…", command=self.browse_output).pack(side=tk.LEFT)
+
+        # 第二行：选项（音质 / 元数据 / 并发） —— 左上
+        opts = ttk.Frame(bottom)
+        opts.pack(fill=tk.X, pady=2)
+
+        ttk.Label(opts, text="音质:").pack(side=tk.LEFT)
+        self.quality_var = tk.StringVar(value="128k（标准）")
+        qcb = ttk.Combobox(opts, textvariable=self.quality_var, state='readonly',
+                           width=14, values=[q[0] for q in QUALITY_LABELS])
+        qcb.pack(side=tk.LEFT, padx=(4, 12))
+
+        self.meta_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="写入元数据（封面/歌词/标签）",
+                        variable=self.meta_var).pack(side=tk.LEFT, padx=(0, 12))
+
+        self.sublyric_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="合并翻译歌词",
+                        variable=self.sublyric_var).pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Label(opts, text="并发:").pack(side=tk.LEFT)
+        self.jobs_var = tk.IntVar(value=3)
+        ttk.Spinbox(opts, from_=1, to=8, width=4,
+                    textvariable=self.jobs_var).pack(side=tk.LEFT, padx=4)
+
+        # 第三行：试听控制
+        prow = ttk.Frame(bottom)
+        prow.pack(fill=tk.X, pady=2)
+
+        self.prev_btn = ttk.Button(prow, text="▶ 试听",
+                                   command=self.preview_selected)
+        self.prev_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.pause_btn = ttk.Button(prow, text="⏸ 暂停", state=tk.DISABLED,
+                                    command=self.toggle_pause)
+        self.pause_btn.pack(side=tk.LEFT, padx=4)
+        self.stop_prev_btn = ttk.Button(prow, text="⏹ 停止", state=tk.DISABLED,
+                                        command=self.stop_preview)
+        self.stop_prev_btn.pack(side=tk.LEFT, padx=4)
+
+        ttk.Label(prow, text="音量").pack(side=tk.LEFT, padx=(12, 2))
+        self.vol_var = tk.DoubleVar(value=self.player.volume)
+        ttk.Scale(prow, from_=0.0, to=1.0, variable=self.vol_var, length=90,
+                  command=self._on_volume).pack(side=tk.LEFT)
+
+        self.preview_var = tk.StringVar(value="试听: —")
+        ttk.Label(prow, textvariable=self.preview_var,
+                  foreground='#0a6b3d').pack(side=tk.LEFT, padx=12)
+
+        # 第四行：按钮 —— 右侧对齐（右下角）
+        btns = ttk.Frame(bottom)
+        btns.pack(fill=tk.X, pady=(4, 0))
+
+        self.start_btn = ttk.Button(btns, text="▶ 一键开始下载", command=self.start_all)
+        self.start_btn.pack(side=tk.RIGHT, padx=4, ipadx=14, ipady=4)
+        self.stop_btn = ttk.Button(btns, text="■ 停止", state=tk.DISABLED, command=self.stop_download)
+        self.stop_btn.pack(side=tk.RIGHT, padx=4, ipadx=14, ipady=4)
+        ttk.Button(btns, text="打开文件夹", command=self.open_output_folder).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btns, text="清理坏文件", command=self.cleanup_broken).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btns, text="开始下载选中", command=self.start_selected).pack(side=tk.RIGHT, padx=4)
+
+        # 进度条
+        self.progress_var = tk.DoubleVar(value=0)
+        ttk.Progressbar(bottom, variable=self.progress_var, maximum=100).pack(fill=tk.X, pady=(4, 0))
+
+        # 状态栏
+        self.status_var = tk.StringVar(value="就绪 — 搜索歌名或粘贴链接添加歌曲，然后点「一键开始下载」")
+        ttk.Label(self.root, textvariable=self.status_var, relief=tk.SUNKEN,
+                  anchor=tk.W, padding=(6, 2)).pack(fill=tk.X, side=tk.BOTTOM)
+
+    # =========================================================
+    # 搜索
+    # =========================================================
+    def do_search(self):
+        kw = self.search_entry.get().strip()
+        if not kw:
+            return
+        self.result_tree.delete(*self.result_tree.get_children())
+        self.search_results.clear()
+        self.status_var.set(f"正在搜索：{kw} …")
+        threading.Thread(target=self._search_worker, args=(kw,), daemon=True).start()
+
+    def _search_worker(self, kw):
+        # 主源：祈杰 Meting-API；被限流/无结果时回退网易云搜索（元数据更全）
+        results, err = [], None
+        try:
+            url = ("https://api.qijieya.cn/meting/?type=search&limit=30&id="
+                   + urllib.parse.quote(kw))
+            req = urllib.request.Request(url, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            })
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            for s in (data if isinstance(data, list) else []):
+                sid = NeteaseDownloader.extract_song_id(s.get('url') or '')
+                if sid:
+                    results.append({
+                        'id': sid,
+                        'title': s.get('name', ''),
+                        'artist': s.get('artist', ''),
+                        'album': '—',
+                        'duration': '—',
+                    })
+        except Exception as e:
+            err = f'Meting-API: {e}'
+
+        if not results:
+            try:
+                url = ("https://music.163.com/api/cloudsearch/pc?s="
+                       + urllib.parse.quote(kw) + "&type=1&limit=30&offset=0")
+                req = urllib.request.Request(url, headers={
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                    'Referer': 'https://music.163.com/',
+                })
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+                songs = ((data.get('result') or {}).get('songs') or [])
+                for s in songs:
+                    dt = s.get('dt') or 0
+                    results.append({
+                        'id': str(s['id']),
+                        'title': s.get('name', ''),
+                        'artist': ', '.join(a.get('name', '')
+                                            for a in (s.get('ar') or [])),
+                        'album': (s.get('al') or {}).get('name', ''),
+                        'duration': f"{dt//60000}:{(dt % 60000)//1000:02d}",
+                    })
+            except Exception as e:
+                err = f'{err or ""}；网易云: {e}'.strip('；')
+
+        if results:
+            self.events.put(('search_ok', results))
+        else:
+            self.events.put(('search_err', err or '搜索无结果'))
+
+    def add_from_search(self):
+        sel = self.result_tree.selection()
+        if not sel:
+            return
+        added = 0
+        for item in sel:
+            idx = self.result_tree.index(item)
+            if 0 <= idx < len(self.search_results):
+                s = self.search_results[idx]
+                if self._add_row(s['id'], s['title'], s['artist']):
+                    added += 1
+        # 不切页，只提示
+        self.status_var.set(f"已添加 {added} 首到下载列表" if added else "所选歌曲已在列表中")
+
+    def copy_song_link(self):
+        sel = self.result_tree.selection()
+        if not sel:
+            return
+        idx = self.result_tree.index(sel[0])
+        if 0 <= idx < len(self.search_results):
+            link = f"https://music.163.com/song?id={self.search_results[idx]['id']}"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(link)
+            self.status_var.set(f"已复制：{link}")
+
+    def show_result_menu(self, event):
+        item = self.result_tree.identify_row(event.y)
+        if item:
+            if item not in self.result_tree.selection():
+                self.result_tree.selection_set(item)
+            self.result_menu.post(event.x_root, event.y_root)
+
+    # =========================================================
+    # 试听
+    # =========================================================
+    @staticmethod
+    def _fmt_sec(s):
+        s = max(0, int(s))
+        return f"{s // 60}:{s % 60:02d}"
+
+    def preview_search(self):
+        sel = self.result_tree.selection()
+        if not sel:
+            self.status_var.set("试听：请先在搜索结果中选中一首")
+            return
+        idx = self.result_tree.index(sel[0])
+        if 0 <= idx < len(self.search_results):
+            s = self.search_results[idx]
+            self._preview_song(s['id'], f"{s['title']} - {s['artist']}")
+
+    def preview_list(self):
+        uids = self.tree.selection()
+        if not uids or uids[0] not in self.rows:
+            self.status_var.set("试听：请先在下载列表中选中一首")
+            return
+        r = self.rows[uids[0]]
+        self._preview_song(r['id'], f"{r['title']} - {r['artist']}")
+
+    def preview_selected(self):
+        """底部按钮：优先下载列表选中，其次搜索结果选中"""
+        if self.tree.selection():
+            self.preview_list()
+        elif self.result_tree.selection():
+            self.preview_search()
+        else:
+            self.status_var.set("试听：请先选中一首歌（搜索结果或下载列表）")
+
+    def _preview_song(self, song_id, label):
+        self.status_var.set(f"试听准备中：{label} …")
+        # tk 控件只能在主线程读，路径先取好再交给工作线程
+        out_dir = self.output_dir.get()
+        threading.Thread(target=self._preview_worker,
+                         args=(song_id, label, out_dir), daemon=True).start()
+
+    def _preview_worker(self, song_id, label, out_dir):
+        try:
+            path = self._find_local_audio(song_id, out_dir)
+            if not path:
+                path = self._fetch_preview(song_id)
+            if not path:
+                self.events.put(('preview_err', '拿不到可试听的音频'))
+                return
+            self.events.put(('preview_ready', path, label,
+                             _duration_of(path)))
+        except Exception as e:
+            self.events.put(('preview_err', str(e)))
+
+    def _find_local_audio(self, song_id, out_dir=None):
+        """在保存目录里找已下载的音频：文件夹名以 [歌曲ID] 结尾"""
+        if out_dir is None:
+            out_dir = self.output_dir.get()
+        out = os.path.abspath(out_dir)
+        if not os.path.isdir(out):
+            return None
+        suffix = f"[{song_id}]"
+        try:
+            entries = os.listdir(out)
+        except OSError:
+            return None
+        for name in entries:
+            if not name.endswith(suffix):
+                continue
+            d = os.path.join(out, name)
+            if not os.path.isdir(d):
+                continue
+            for f in sorted(os.listdir(d)):
+                ext = os.path.splitext(f)[1].lower()
+                if ext in ('.mp3', '.flac', '.m4a', '.ogg', '.wav'):
+                    p = os.path.join(d, f)
+                    if os.path.isfile(p) and os.path.getsize(p) > 4096:
+                        return p
+        return None
+
+    def _cache_path(self, name):
+        return os.path.join(self.player.cache_dir, name)
+
+    def _to_cache(self, src):
+        """本地文件中转到 ASCII 缓存路径（miniaudio 播放中文路径会失败）"""
+        ext = os.path.splitext(src)[1].lower() or '.mp3'
+        key = hashlib.md5(os.path.abspath(src).encode('utf-8')).hexdigest()[:16]
+        dst = self._cache_path('L' + key + ext)
+        try:
+            if (os.path.isfile(dst)
+                    and os.path.getsize(dst) == os.path.getsize(src)):
+                return dst
+            shutil.copyfile(src, dst)
+            return dst
+        except OSError:
+            return None
+
+    def _fetch_preview(self, song_id):
+        """在线取回试听音频（128k，缓存后复用）"""
+        dst = self._cache_path(f'S{song_id}_128.mp3')
+        if os.path.isfile(dst) and os.path.getsize(dst) > 10000:
+            with open(dst, 'rb') as f:
+                head = f.read(16)
+            if head[:3] == b'ID3' or head[:2] in (b'\xff\xfb', b'\xff\xf3',
+                                                  b'\xff\xf2', b'\xff\xfa'):
+                return dst
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        url = f"https://api.qijieya.cn/meting/?type=url&id={song_id}&br=128"
+        req = urllib.request.Request(url, headers={
+            'User-Agent': UA, 'Referer': 'https://music.163.com/'})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+        head = data[:64].lstrip().lower()
+        if (not data or head.startswith(b'<!doctype')
+                or head.startswith(b'<html') or head.startswith(b'{')):
+            raise RuntimeError('接口返回的不是音频（可能被限流），稍后再试')
+        tmp = dst + '.part'
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, dst)
+        return dst
+
+    def toggle_pause(self):
+        if self.player.state in ('playing', 'paused'):
+            self.player.toggle_pause()
+
+    def stop_preview(self):
+        self.player.stop()
+        self.preview_var.set("试听: —")
+        self.status_var.set("已停止试听")
+
+    def _on_volume(self, v):
+        try:
+            self.player.set_volume(float(v))
+        except Exception:
+            pass
+
+    def _start_playback(self, path, label, total):
+        """主线程启动内嵌播放，失败则回退系统默认播放器"""
+        try:
+            self.player.play(path, label, total)
+            src = "本地" if not os.path.basename(path).startswith('S') else "在线"
+            self.status_var.set(f"试听中（{src}）：{label}")
+        except Exception as e:
+            try:
+                os.startfile(path)
+                self.status_var.set(f"试听（外部播放器）：{label}")
+                self.preview_var.set(f"▶ 外部播放: {label}")
+            except Exception as e2:
+                self.status_var.set(f"试听失败：{e} / {e2}")
+
+    def _update_preview_label(self):
+        p = self.player
+        if p.state == 'idle' or not p.label:
+            if self.pause_btn['state'] != tk.DISABLED:
+                self.pause_btn.config(state=tk.DISABLED, text="⏸ 暂停")
+                self.stop_prev_btn.config(state=tk.DISABLED)
+            return
+        self.pause_btn.config(state=tk.NORMAL,
+                              text="⏸ 暂停" if p.state == 'playing' else "▶ 继续")
+        self.stop_prev_btn.config(state=tk.NORMAL)
+        pos = self._fmt_sec(p.position())
+        total = self._fmt_sec(p.total())
+        if p.ended:
+            mark, extra = '✅', '播完'
+        elif p.state == 'paused':
+            mark, extra = '⏸', '已暂停'
+        else:
+            mark, extra = '▶', '试听中'
+        span = f"{pos} / {total}" if p.total() else pos
+        self.preview_var.set(f"{mark} {extra}: {p.label}  {span}")
+
+    # =========================================================
+    # 手动添加 / 列表操作
+    # =========================================================
+    def add_song(self):
+        raw = self.url_entry.get().strip()
+        if not raw:
+            return
+        lines = [l.strip() for l in raw.splitlines() if l.strip()]
+        added = 0
+        for line in lines:
+            sid = NeteaseDownloader.extract_song_id(line)
+            if not sid:
+                messagebox.showwarning("无效输入", f"无法识别：{line}")
+                continue
+            if self._add_row(sid, "获取中…", ""):
+                added += 1
+                threading.Thread(target=self._fill_info, args=(sid,), daemon=True).start()
+        if added:
+            self.url_entry.delete(0, tk.END)
+            self.status_var.set(f"已添加 {added} 首")
+
+    def _add_row(self, song_id, title, artist):
+        for r in self.rows.values():
+            if r['id'] == song_id:
+                return False
+        uid = str(self.next_uid)
+        self.next_uid += 1
+        self.rows[uid] = {'id': song_id, 'title': title, 'artist': artist,
+                          'status': '待下载', 'progress': 0, 'state': 'pending'}
+        self.tree.insert('', tk.END, iid=uid,
+                         values=(song_id, title, artist, '待下载', '0%'))
+        return True
+
+    def _fill_info(self, song_id):
+        try:
+            r = __import__('requests').get(
+                "https://api.qijieya.cn/meting/",
+                params={'type': 'song', 'id': song_id}, timeout=15)
+            d = r.json()
+            item = d[0] if isinstance(d, list) and d else {}
+            self.events.put(('info', song_id,
+                             item.get('name') or '未知',
+                             item.get('artist') or '未知'))
+        except Exception:
+            pass
+
+    def paste_url(self):
+        try:
+            self.url_entry.delete(0, tk.END)
+            self.url_entry.insert(0, self.root.clipboard_get())
+        except Exception:
+            pass
+
+    def _selected_uids(self):
+        return list(self.tree.selection())
+
+    def remove_selected(self):
+        for uid in self._selected_uids():
+            if uid in self.rows:
+                del self.rows[uid]
+            self.tree.delete(uid)
+
+    def clear_list(self):
+        if not self.rows:
+            return
+        if messagebox.askyesno("确认", "清空整个下载列表？"):
+            self.tree.delete(*self.tree.get_children())
+            self.rows.clear()
+
+    def reset_selected(self):
+        for uid in self._selected_uids():
+            r = self.rows.get(uid)
+            if r and r['state'] != 'running':
+                r['status'] = '待下载'
+                r['progress'] = 0
+                r['state'] = 'pending'
+                self._refresh_row(uid)
+
+    def show_ctx(self, event):
+        item = self.tree.identify_row(event.y)
+        if item:
+            if item not in self.tree.selection():
+                self.tree.selection_set(item)
+            self.ctx.post(event.x_root, event.y_root)
+
+    def _refresh_row(self, uid):
+        r = self.rows.get(uid)
+        if not r:
+            return
+        try:
+            self.tree.item(uid, values=(r['id'], r['title'], r['artist'],
+                                        r['status'], f"{int(r['progress'])}%"))
+        except tk.TclError:
+            pass
+
+    # =========================================================
+    # 下载
+    # =========================================================
+    def _quality_code(self):
+        label = self.quality_var.get()
+        for lb, code in QUALITY_LABELS:
+            if lb == label:
+                return code
+        return '128k'
+
+    def start_all(self):
+        # 只处理「未完成」和「之前失败（可重试）」的行；
+        # 已完成、下载中、无版权/VIP 的行不再重复下
+        uids = [u for u, r in self.rows.items()
+                if r.get('state') in ('pending', 'failed')]
+        if not uids and self.rows:
+            done = sum(1 for r in self.rows.values() if r.get('state') == 'done')
+            na = sum(1 for r in self.rows.values() if r.get('state') == 'unavailable')
+            msg = "所有歌曲都已处理过，无需重复下载"
+            if done or na:
+                msg += f"\n（已完成 {done} 首"
+                if na:
+                    msg += f"，无版权/VIP {na} 首"
+                msg += "）"
+            messagebox.showinfo("提示", msg)
+            return
+        self._start(uids)
+
+    def start_selected(self):
+        uids = [u for u in self._selected_uids()
+                if u in self.rows and self.rows[u].get('state') != 'running']
+        if not uids:
+            messagebox.showinfo("提示", "请先在列表中选择歌曲")
+            return
+        self._start(uids)
+
+    def _start(self, uids):
+        if self.is_downloading:
+            messagebox.showinfo("提示", "正在下载中，请先停止")
+            return
+        if not uids:
+            messagebox.showinfo("提示", "没有待下载的歌曲")
+            return
+
+        self.is_downloading = True
+        self.stop_event.clear()
+        self.start_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.NORMAL)
+        self.progress_var.set(0)
+
+        jobs = max(1, int(self.jobs_var.get()))
+        self.status_var.set(f"开始下载 {len(uids)} 首，并发 {jobs} …")
+
+        self.worker = threading.Thread(
+            target=self._download_worker,
+            args=(uids, jobs, self.output_dir.get(), self._quality_code(),
+                  self.meta_var.get(), self.sublyric_var.get()),
+            daemon=True)
+        self.worker.start()
+
+    def _download_worker(self, uids, jobs, out_dir, quality, meta, sublyric):
+        try:
+            dl = NeteaseDownloader(
+                output_dir=out_dir, max_workers=jobs, quality=quality,
+                write_metadata=meta, include_sub_lyric=sublyric)
+        except Exception as e:
+            self.events.put(('done', 0, len(uids), str(e)))
+            return
+
+        total = len(uids)
+        state = {'done': 0, 'ok': 0}
+        lock = threading.Lock()
+
+        def task(uid):
+            if self.stop_event.is_set():
+                return
+            r = self.rows.get(uid)
+            if not r:
+                return
+            song_id = r['id']
+
+            def status_cb(text):
+                self.events.put(('status', uid, text))
+
+            r['state'] = 'running'
+            self.events.put(('status', uid, '开始…'))
+            ok, msg = False, '失败'
+            try:
+                result = dl.process_song(song_id, status_cb=status_cb)
+                ok = bool(result.get('success'))
+                if ok:
+                    msg = f"完成 [{result['quality']}]"
+                else:
+                    msg = result.get('error') or '失败'
+                    if result.get('folder'):
+                        msg += '；封面/歌词已保存'
+            except Exception as e:
+                # 单首异常不能拖垮整个下载线程
+                ok, msg = False, f'异常: {e}'
+            with lock:
+                state['done'] += 1
+                if ok:
+                    state['ok'] += 1
+                self.events.put(('progress', state['done'] * 100 // total))
+            self.events.put(('finish_one', uid, ok, msg))
+
+        err = None
+        try:
+            with ThreadPoolExecutor(max_workers=jobs) as ex:
+                list(ex.map(task, uids))
+        except Exception as e:
+            err = str(e)
+
+        self.events.put(('done', state['ok'], total, err))
+
+    def stop_download(self):
+        if self.is_downloading:
+            self.stop_event.set()
+            self.status_var.set("正在停止…（等待当前任务结束）")
+
+    def download_done(self, ok, total, error):
+        self.is_downloading = False
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
+        if error:
+            self.status_var.set(f"出错：{error}")
+            messagebox.showerror("出错", error)
+            return
+        self.status_var.set(f"完成：成功 {ok}/{total} — 保存在 {self.output_dir.get()}")
+        try:
+            if self.progress_var.get() >= 100:
+                self.progress_var.set(100)
+        except Exception:
+            pass
+
+    # =========================================================
+    # 事件泵
+    # =========================================================
+    def pump_events(self):
+        try:
+            while True:
+                ev = self.events.get_nowait()
+                kind = ev[0]
+
+                if kind == 'search_ok':
+                    results = ev[1]
+                    self.search_results = results
+                    self.result_tree.delete(*self.result_tree.get_children())
+                    for s in results:
+                        self.result_tree.insert(
+                            '', tk.END,
+                            values=(s['title'], s['artist'], s['album'], s['duration']))
+                    self.status_var.set(
+                        f"搜索完成，共 {len(results)} 条结果（双击添加）"
+                        if results else "搜索完成，没有找到结果")
+                elif kind == 'search_err':
+                    self.status_var.set(f"搜索失败：{ev[1]}")
+                    messagebox.showerror("搜索失败", ev[1])
+                elif kind == 'info':
+                    _, sid, title, artist = ev
+                    for uid, r in self.rows.items():
+                        if r['id'] == sid:
+                            r['title'], r['artist'] = title, artist
+                            self._refresh_row(uid)
+                elif kind == 'status':
+                    _, uid, text = ev
+                    r = self.rows.get(uid)
+                    if r:
+                        r['status'] = text
+                        if r.get('state') in ('pending', 'failed'):
+                            r['state'] = 'running'
+                        self._refresh_row(uid)
+                elif kind == 'finish_one':
+                    _, uid, ok, msg = ev
+                    r = self.rows.get(uid)
+                    if r:
+                        if ok:
+                            r['state'] = 'done'
+                            prefix = '✅ '
+                        elif ('无版权' in msg or '需要VIP' in msg
+                              or '-110' in msg or '-111' in msg):
+                            # 换账号/换接口都下不了，一键开始时不再反复重试
+                            r['state'] = 'unavailable'
+                            prefix = '⛔ '
+                        else:
+                            r['state'] = 'failed'
+                            prefix = '❌ '
+                        r['status'] = prefix + msg
+                        r['progress'] = 100 if ok else r['progress']
+                        self._refresh_row(uid)
+                elif kind == 'progress':
+                    self.progress_var.set(ev[1])
+                elif kind == 'done':
+                    self.download_done(ev[1], ev[2], ev[3])
+                elif kind == 'cleanup_done':
+                    n = ev[1]
+                    if n < 0:
+                        self.status_var.set(f"清理失败：{ev[2]}")
+                        messagebox.showerror("清理失败", ev[2])
+                    else:
+                        self.status_var.set(f"清理完成：删除 {n} 个坏文件")
+                        messagebox.showinfo(
+                            "清理完成",
+                            f"已删除 {n} 个坏文件（下载到网页的假音频）\n"
+                            "对应歌曲重新下载即可，无版权/VIP歌曲仍会失败")
+                elif kind == 'preview_ready':
+                    self._start_playback(ev[1], ev[2], ev[3])
+                elif kind == 'preview_err':
+                    self.status_var.set(f"试听失败：{ev[1]}")
+        except queue.Empty:
+            pass
+        self._update_preview_label()
+        try:
+            self.root.after(100, self.pump_events)
+        except tk.TclError:
+            pass        # 窗口已关闭
+
+    # =========================================================
+    # 其它
+    # =========================================================
+    def browse_output(self):
+        d = filedialog.askdirectory(initialdir=self.output_dir.get())
+        if d:
+            self.output_dir.set(d)
+
+    def open_output_folder(self):
+        p = self.output_dir.get()
+        if os.path.isdir(p):
+            os.startfile(p)
+        else:
+            messagebox.showinfo("提示", "目录尚未创建，下载完成后会自动创建")
+
+    def cleanup_broken(self):
+        """删除下成网页的坏音频文件"""
+        p = self.output_dir.get()
+        if not os.path.isdir(p):
+            messagebox.showinfo("提示", "目录还不存在，没有需要清理的文件")
+            return
+        threading.Thread(target=self._cleanup_worker, args=(p,), daemon=True).start()
+
+    def _cleanup_worker(self, p):
+        try:
+            dl = NeteaseDownloader(output_dir=p)
+            removed = dl.cleanup_broken()
+            self.events.put(('cleanup_done', len(removed)))
+        except Exception as e:
+            self.events.put(('cleanup_done', -1, str(e)))
+
+    def _on_close(self):
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use('vista' if sys.platform == 'win32' else 'clam')
+    except Exception:
+        pass
+    SimpleDownloaderGUI(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

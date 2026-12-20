@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 下载的音乐（版权文件，不入库）
+downloads/
+_test_out/
+
+# PyInstaller 打包产物
+build/
+dist/
+
+# 系统 / 编辑器
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
