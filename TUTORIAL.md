@@ -12,8 +12,8 @@
 
 | 文件 | 说明 |
 |------|------|
-| `网易云音乐下载器-v1.0.0-win64.exe` | **Windows 免安装单文件版**（仅含 SimpleGUI，双击即用，无需装 Python） |
-| `使用教程.md` | 就是本文档，随发行版附带 |
+| `NeteaseMusicDownloader-v1.0.0-win64.exe` | **Windows 免安装单文件版**（仅含 SimpleGUI，双击即用，无需装 Python） |
+| `TUTORIAL.md` | 就是本文档，随发行版附带（附件标题显示「使用教程」） |
 
 系统要求：Windows 10 / 11（64 位）。需要能访问 `api.qijieya.cn`（主数据源）。
 
@@ -21,7 +21,7 @@
 
 ## 二、第一次打开
 
-1. 双击 `网易云音乐下载器-v1.0.0-win64.exe`。
+1. 双击 `NeteaseMusicDownloader-v1.0.0-win64.exe`。
 2. 如果 Windows 弹出蓝色提示「**Windows 已保护你的电脑**」：
    - 点「**更多信息**」→「**仍要运行**」。
    - 原因：个人开发者未购买代码签名证书，属于正常提示，不是病毒。

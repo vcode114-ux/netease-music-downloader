@@ -8,8 +8,8 @@
 
 不想装 Python？直接去 **[Releases](../../releases/latest)** 下载：
 
-- **`网易云音乐下载器-v1.0.0-win64.exe`** — Windows 64 位单文件版（仅 SimpleGUI，双击即用）
-- **`使用教程.md`** — 图文使用教程（也见仓库内 [TUTORIAL.md](TUTORIAL.md)）
+- **`NeteaseMusicDownloader-v1.0.0-win64.exe`** — Windows 64 位单文件版（仅 SimpleGUI，双击即用）
+- **`TUTORIAL.md`** — 图文使用教程，随发行版附带（附件标题显示「使用教程」）
 
 ![深色模式](assets/theme-dark.png)
 
