@@ -9,6 +9,7 @@
   - 可选音质（128k / 192k / 320k / FLAC无损）
   - 试听：搜索结果 / 下载列表一键试听（本地文件优先，在线取回次之），暂停/停止/音量
   - 内容校验 + 一键清理坏文件
+  - 右下角作者署名：头像（点击打开 B 站主页）+ By Vcode + GitHub 链接
 """
 
 import tkinter as tk
@@ -24,9 +25,11 @@ import hashlib
 import tempfile
 import urllib.request
 import urllib.parse
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 
 from netease_downloader import NeteaseDownloader
+from avatar_data import AVATAR_PNG_B64
 
 try:
     import miniaudio
@@ -49,6 +52,11 @@ QUALITY_LABELS = [
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36')
+
+# 右下角署名
+APP_AUTHOR = 'Vcode'
+BILIBILI_URL = 'https://space.bilibili.com/398211438'
+GITHUB_URL = 'https://github.com/vcode114-ux/netease-music-downloader'
 
 
 # =========================================================
@@ -161,6 +169,10 @@ def apply_theme(root, style, dark, menus=()):
     _sc(style, 'Muted.TLabel', background=c['bg'], foreground=c['muted'])
     _sc(style, 'Accent.TLabel', background=c['bg'], foreground=c['accent'])
     _sc(style, 'Status.TLabel', background=c['status_bg'], foreground=c['fg'])
+    _sc(style, 'Status.TFrame', background=c['status_bg'])
+    _sc(style, 'Author.TLabel', background=c['status_bg'], foreground=c['accent'])
+    _sc(style, 'MutedStatus.TLabel', background=c['status_bg'], foreground=c['muted'])
+    _sc(style, 'Link.TLabel', background=c['status_bg'], foreground=c['select'])
 
     _sc(style, 'TButton', background=c['btn'], foreground=c['fg'],
         bordercolor=c['border'], focuscolor=c['btn'], padding=(8, 4))
@@ -387,6 +399,7 @@ class SimpleDownloaderGUI:
         self.worker = None
         self.player = PreviewPlayer()
         self._pump_job = None
+        self.avatar_label = None
 
         # 主题：记住上次选择，第一次运行跟随 Windows 设置
         cfg = load_config()
@@ -568,14 +581,84 @@ class SimpleDownloaderGUI:
         self.progress_var = tk.DoubleVar(value=0)
         ttk.Progressbar(bottom, variable=self.progress_var, maximum=100).pack(fill=tk.X, pady=(4, 0))
 
-        # 状态栏
+        # 状态栏（左：状态文字；右：作者署名）
+        sbar2 = ttk.Frame(self.root, style='Status.TFrame')
+        sbar2.pack(fill=tk.X, side=tk.BOTTOM)
+
+        # 右下角署名先占位，状态文字再长也不会把它挤出窗口
+        self._build_credit_bar(sbar2)
+
         self.status_var = tk.StringVar(value="就绪 — 搜索歌名或粘贴链接添加歌曲，然后点「一键开始下载」")
-        ttk.Label(self.root, textvariable=self.status_var, style='Status.TLabel',
-                  anchor=tk.W, padding=(8, 3)).pack(fill=tk.X, side=tk.BOTTOM)
+        ttk.Label(sbar2, textvariable=self.status_var, style='Status.TLabel',
+                  anchor=tk.W, padding=(8, 3)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # 让下载列表最后分配空间：窗口再小也只压缩列表，不挤掉底部按钮/进度条/状态栏
         lf.pack_forget()
         lf.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+    # =========================================================
+    # 右下角作者署名：头像（点开 B 站）+ By Vcode + GitHub
+    # =========================================================
+    def _palette(self):
+        return PALETTES['dark' if self.dark else 'light']
+
+    def _load_avatar_image(self, size):
+        """把内嵌的 base64 圆头像解码成 Tk 图片（失败返回 None，不影响主界面）"""
+        try:
+            import base64
+            data = base64.b64decode(AVATAR_PNG_B64)
+            img = tk.PhotoImage(data=data)
+            # base64 里的 PNG 已按 24x24 生成；窗口缩放比例大时按需放大
+            factor = max(1, size // 24)
+            if factor > 1:
+                img = img.zoom(factor, factor)
+            return img
+        except Exception:
+            return None
+
+    def _build_credit_bar(self, parent):
+        c = self._palette()
+        self.credit_bar = ttk.Frame(parent, style='Status.TFrame')
+        self.credit_bar.pack(side=tk.RIGHT, padx=(8, 10), pady=2)
+
+        # 头像：点击打开 B 站个人空间
+        self.avatar_img = self._load_avatar_image(24)
+        if self.avatar_img is not None:
+            self.avatar_label = tk.Label(
+                self.credit_bar, image=self.avatar_img, bd=0,
+                cursor='hand2', bg=c['status_bg'], highlightthickness=0)
+            self.avatar_label.pack(side=tk.LEFT, padx=(0, 4))
+            self.avatar_label.bind('<Button-1>', lambda e: self._open_url(BILIBILI_URL, '哔哩哔哩主页'))
+
+        # By Vcode：同样点开 B 站主页
+        self.author_label = ttk.Label(self.credit_bar, text=f'By {APP_AUTHOR}',
+                                      style='Author.TLabel', cursor='hand2')
+        self.author_label.pack(side=tk.LEFT)
+        self.author_label.bind('<Button-1>', lambda e: self._open_url(BILIBILI_URL, '哔哩哔哩主页'))
+
+        ttk.Label(self.credit_bar, text=' · ', style='MutedStatus.TLabel').pack(side=tk.LEFT)
+
+        # GitHub 仓库链接
+        self.github_label = ttk.Label(self.credit_bar, text='GitHub',
+                                      style='Link.TLabel', cursor='hand2')
+        self.github_label.pack(side=tk.LEFT)
+        self.github_label.bind('<Button-1>', lambda e: self._open_url(GITHUB_URL, 'GitHub 仓库'))
+
+    def _restyle_credit_bar(self):
+        """切换主题时同步 tk.Label（头像）的底色，ttk 的会自己更新"""
+        c = self._palette()
+        try:
+            if getattr(self, 'avatar_label', None) is not None:
+                self.avatar_label.configure(bg=c['status_bg'], activebackground=c['status_bg'])
+        except Exception:
+            pass
+
+    def _open_url(self, url, name):
+        try:
+            webbrowser.open(url)
+            self.status_var.set(f'已在浏览器打开{name}：{url}')
+        except Exception as e:
+            self.status_var.set(f'打开{name}失败：{e}')
 
     # =========================================================
     # 主题切换
@@ -590,6 +673,7 @@ class SimpleDownloaderGUI:
             self.theme_btn.config(text=self._theme_btn_text())
         except Exception:
             pass
+        self._restyle_credit_bar()
 
     def toggle_theme(self):
         self.dark = not self.dark

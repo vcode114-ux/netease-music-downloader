@@ -1,5 +1,23 @@
 # 发行说明
 
+## v1.0.2（2026-12-21）
+
+### 下载
+- **NeteaseMusicDownloader-v1.0.2-win64.exe**：Windows 64 位免安装单文件版，仅含 SimpleGUI，双击即用，无需安装 Python。
+- **GUIDE-v1.0.2.md**：图文教程，随发行版附送；也可在仓库直接阅读 [TUTORIAL.md](https://github.com/vcode114-ux/netease-music-downloader/blob/main/TUTORIAL.md)。
+
+### 新增
+- 👤 **右下角作者署名**：状态栏右侧固定显示「工作区圆形头像 + `By Vcode` + `GitHub`」，深色 / 浅色主题自动配色。
+  - 点击头像或 `By Vcode` → 打开作者的哔哩哔哩个人空间 <https://space.bilibili.com/398211438>
+  - 点击 `GitHub` → 打开项目仓库 <https://github.com/vcode114-ux/netease-music-downloader>
+  - 悬停显示手型指针，点击后用系统默认浏览器打开并在状态栏提示；头像内嵌在程序里，单文件 exe 无需附带图片。
+
+### 说明
+- 窗口缩到最小（720×700）或状态栏文字很长时，署名栏不会被挤出窗口。
+- 教程、README 同步补充「右下角作者署名与链接」章节与截图。
+
+---
+
 ## v1.0.1（2026-12-20）
 
 ### 下载

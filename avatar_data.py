@@ -1,0 +1,22 @@
+"""作者署名栏用的小圆头像（内嵌 base64 PNG，避免单文件 exe 找不到外部资源）。
+
+头像来源：工作区 `头像.jpg`，居中裁成圆形、缩到 24x24。
+"""
+
+AVATAR_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAMAAADXqc3KAAABIFBMVEVhVFZkLjNaVFZXNTjMnNEuFBdhVV19gpLacXng1+SI"
+    "U1yIQkjWNkcgDQ87O0V+gH5iZoDsc4HFnn4sCxh3PkdlLDLTxLyAND4AAADp5u719vnNyM7Y1+bX1Nfj3eiMhY7LqqxtWmbX"
+    "tre3tbi2lZXo19asqLDSaHU0KDS8uschICFpREvWWGJLPUzCvcqxio4cGBhOS0xbU2RILDVqam7Ol5mjmqV5dYLm49yJdHXQ"
+    "zeQFBQbkubsVCgx3c3nousPqg4wsER0kGi05LEA7NERVR0/ImaBbWVpvbXDKiZN4dHLOUVwhGBeMXmO5t7qGa3KsmpmHhYua"
+    "l6imO0Wpam2wS1SpVrWre3uvCR23eIG6dcCCeHeCdHarpaO/wNcbGBpQAh4cAAAAYHRSTlOKlGBu/1X9//3//5v/J8f/////"
+    "//vH//8A/v78/vz+/fv+/v/7///9/P8n/vz+//wmVf/6//7/+vn////9I////v3//////2V8/439KPzF/8Wb//T9/v//////"
+    "x57H///EtkL4AAABpklEQVR42k2Sh27bQAxAz3Zmd5sOk7ypLUuy5G0ntrP3nt3t//9FT3aClDgQBz6S4GL1uZzVrryRr69q"
+    "xaOBzfTkZRj6B8oXmvKTxjNY7IThiviu/WGPnK+i9QSqveTjll4yztTs9/XSyD+cg0Vn3Mup2VZgdnaU3DPn1CrB5PbOiYIo"
+    "gyDa293NTHyzrYaFBZX7W70cDBRS27TbWYYqygJWZ6/T9NTBPiICB0QpceHBSbyCVdI0HWMTrHAAtG/hB95FjH26P12ZGebK"
+    "BsIQ9PYbFnU6X2hmj7sCIJhykNAzA3aZJIm2QEJ/rQl42eE244t3y0x7Xm6/nIKDb6u4Gh4rBbmJ+0yNjDcD7uYrHyHcVGo9"
+    "d4jYT09/5sB5k+C9BVvg3sTuWPxmzNIPxPl62UUp1kd5cMLOSEpBRJa83Z8CiD8C5LkqWP2XLUiSy/mg2+0aILIVHlfsrIpZ"
+    "0zHQBqG7IUsAelKOvVUS1wIX3b8gbJdYmy/q0AZbP0VCEAgusfq02qoo54dCSAQhqfV8DI3rsliwWYCu/zuGEh1dlO1fHDUe"
+    "Df8AS8hN8c4bIgMAAAAASUVORK5CYII="
+)
+
+__all__ = ["AVATAR_PNG_B64"]
