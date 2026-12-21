@@ -10,6 +10,7 @@
   - 试听：搜索结果 / 下载列表一键试听（本地文件优先，在线取回次之），暂停/停止/音量
   - 内容校验 + 一键清理坏文件
   - 右下角作者署名：头像（点击打开 B 站主页）+ By Vcode + GitHub 链接
+  - 自动更新：启动时静默检查 GitHub 新版本，一键下载并原地替换重启
 """
 
 import tkinter as tk
@@ -30,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from netease_downloader import NeteaseDownloader
 from avatar_data import AVATAR_PNG_B64
+import updater
 
 try:
     import miniaudio
@@ -57,6 +59,7 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
 APP_AUTHOR = 'Vcode'
 BILIBILI_URL = 'https://space.bilibili.com/398211438'
 GITHUB_URL = 'https://github.com/vcode114-ux/netease-music-downloader'
+APP_VERSION = updater.APP_VERSION
 
 
 # =========================================================
@@ -400,16 +403,35 @@ class SimpleDownloaderGUI:
         self.player = PreviewPlayer()
         self._pump_job = None
         self.avatar_label = None
+        self.update_info = None          # check_for_update 的结果
+        self.update_thread = None
+        self.update_downloading = False
+        self._checking_update = False
+        self._update_dlg = None
+        self._updating = False
 
         # 主题：记住上次选择，第一次运行跟随 Windows 设置
         cfg = load_config()
         self.dark = bool(cfg.get('dark')) if 'dark' in cfg else system_prefers_dark()
         self.style = ttk.Style(self.root)
 
+        # 上次更新留下的旧 exe（* .old-时间戳.exe）顺手删掉
+        try:
+            updater.cleanup_leftovers()
+        except Exception:
+            pass
+
         self.setup_ui()
         self.apply_current_theme()
         self.pump_events()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # 启动后延迟静默检查更新，不耽误打开界面
+        if '--updated-from' in sys.argv:
+            i = sys.argv.index('--updated-from')
+            old = sys.argv[i + 1] if i + 1 < len(sys.argv) else '旧版本'
+            self.status_var.set(f'已自动更新到 v{APP_VERSION}（原 v{old}），设置和下载目录保持不变')
+        self.root.after(1200, lambda: self.check_updates(silent=True))
 
     # =========================================================
     # UI
@@ -587,6 +609,8 @@ class SimpleDownloaderGUI:
 
         # 右下角署名先占位，状态文字再长也不会把它挤出窗口
         self._build_credit_bar(sbar2)
+        # 版本号 + 检查更新（在署名左侧）
+        self._build_update_bar(sbar2)
 
         self.status_var = tk.StringVar(value="就绪 — 搜索歌名或粘贴链接添加歌曲，然后点「一键开始下载」")
         ttk.Label(sbar2, textvariable=self.status_var, style='Status.TLabel',
@@ -659,6 +683,270 @@ class SimpleDownloaderGUI:
             self.status_var.set(f'已在浏览器打开{name}：{url}')
         except Exception as e:
             self.status_var.set(f'打开{name}失败：{e}')
+
+    # =========================================================
+    # 自动更新
+    # =========================================================
+    def _build_update_bar(self, parent):
+        """状态栏里的版本号 + 「检查更新」；发现新版本时变成可点的提示"""
+        bar = ttk.Frame(parent, style='Status.TFrame')
+        bar.pack(side=tk.RIGHT, padx=(8, 6), pady=2)
+        self.update_bar = bar
+
+        self.version_label = ttk.Label(bar, text=f'v{APP_VERSION}',
+                                       style='MutedStatus.TLabel')
+        self.version_label.pack(side=tk.LEFT, padx=(0, 0))
+
+        ttk.Label(bar, text=' · ', style='MutedStatus.TLabel').pack(side=tk.LEFT)
+
+        self.update_link = ttk.Label(bar, text='检查更新', style='Link.TLabel',
+                                     cursor='hand2')
+        self.update_link.pack(side=tk.LEFT)
+        self.update_link.bind('<Button-1>', lambda e: self.check_updates(silent=False))
+
+    def _set_update_link(self, text, style='Link.TLabel'):
+        try:
+            self.update_link.configure(text=text, style=style)
+        except Exception:
+            pass
+
+    def check_updates(self, silent=False):
+        """silent=True：启动时静默检查，有新版本只在状态栏提示，不弹窗"""
+        if self._checking_update or self._updating:
+            if not silent:
+                self.status_var.set('正在检查更新，请稍候…')
+            return
+        self._checking_update = True
+        self._silent_check = silent
+        self._set_update_link('检查中…')
+        if not silent:
+            self.status_var.set(f'正在检查更新（当前 v{APP_VERSION}）…')
+        threading.Thread(target=self._check_update_worker, daemon=True).start()
+
+    def _check_update_worker(self):
+        try:
+            info = updater.check_for_update()
+            self.events.put(('update_checked', info))
+        except Exception as e:
+            self.events.put(('update_check_err', str(e)))
+
+    def _on_update_checked(self, info):
+        self._checking_update = False
+        silent = getattr(self, '_silent_check', False)
+        self.update_info = info
+        if info.get('available'):
+            self._set_update_link(f'⬆ 新版本 v{info["latest"]}', style='Author.TLabel')
+            if silent:
+                self.status_var.set(
+                    f'发现新版本 v{info["latest"]}（当前 v{APP_VERSION}）'
+                    f' — 点状态栏的「新版本」即可更新')
+            else:
+                self.status_var.set(f'发现新版本 v{info["latest"]}（当前 v{APP_VERSION}）')
+                self._show_update_dialog(info)
+        else:
+            self._set_update_link('检查更新')
+            if not silent:
+                self.status_var.set(f'已是最新版本 v{APP_VERSION}')
+                messagebox.showinfo(
+                    '检查更新',
+                    f'当前已是最新版本：v{APP_VERSION}\n\n'
+                    f'项目主页：{updater.RELEASES_PAGE}')
+            # 静默检查且已是最新：不改状态栏文字，避免覆盖「已自动更新到…」等提示
+
+    def _on_update_check_err(self, msg):
+        self._checking_update = False
+        silent = getattr(self, '_silent_check', False)
+        self._set_update_link('检查更新')
+        if silent:
+            # 断网/接口抽风时不要打扰用户
+            return
+        self.status_var.set(f'检查更新失败：{msg}')
+        messagebox.showwarning(
+            '检查更新失败',
+            f'无法连接 GitHub 检查更新：\n{msg}\n\n'
+            f'可以手动打开下载页：{updater.RELEASES_PAGE}')
+
+    def _show_update_dialog(self, info):
+        """新版本详情窗口：更新说明 + 立即更新 / 稍后 / 打开下载页"""
+        if getattr(self, '_update_dlg', None) is not None:
+            try:
+                self._update_dlg.lift()
+                return
+            except Exception:
+                self._update_dlg = None
+
+        c = self._palette()
+        dlg = tk.Toplevel(self.root)
+        self._update_dlg = dlg
+        dlg.title(f'发现新版本 v{info["latest"]}')
+        dlg.transient(self.root)
+        dlg.configure(bg=c['bg'])
+        dlg.resizable(True, True)
+        try:
+            dlg.geometry('560x420')
+            dlg.minsize(460, 300)
+        except Exception:
+            pass
+
+        head = ttk.Frame(dlg, padding=(12, 10, 12, 6))
+        head.pack(fill=tk.X)
+        ttk.Label(head, text=f'发现新版本 v{info["latest"]}',
+                  style='Accent.TLabel').pack(side=tk.LEFT)
+        ttk.Label(head, text=f'  当前 v{APP_VERSION}',
+                  style='Muted.TLabel').pack(side=tk.LEFT)
+
+        body = ttk.Frame(dlg, padding=(12, 0, 12, 0))
+        body.pack(fill=tk.BOTH, expand=True)
+        txt = tk.Text(body, wrap='word', height=12, bd=0, relief='flat',
+                      bg=c['panel'], fg=c['fg'], insertbackground=c['fg'],
+                      padx=8, pady=8)
+        sb = ttk.Scrollbar(body, orient='vertical', command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        txt.insert('1.0', info.get('notes') or '（该版本没有填写更新说明）')
+        txt.configure(state='disabled')
+
+        foot = ttk.Frame(dlg, padding=(12, 8, 12, 12))
+        foot.pack(fill=tk.X)
+
+        self._dlg_progress = ttk.Progressbar(foot, maximum=100)
+        self._dlg_status = tk.StringVar(
+            value=('点击「立即更新」会自动下载并替换为新版本，'
+                   '重启后完成更新' if updater.is_frozen()
+                   else '当前是源码运行，自动更新只支持打包后的 exe'))
+
+        def close_dialog():
+            self._update_dlg = None
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        def open_page():
+            self._open_url(info.get('url') or updater.RELEASES_PAGE, 'GitHub 发行页')
+
+        def start_update():
+            if not updater.is_frozen():
+                messagebox.showinfo(
+                    '自动更新不可用',
+                    '当前是源码运行模式，无法自动替换程序。\n'
+                    '请前往 GitHub 发行页下载新版 exe，或重新打包。')
+                open_page()
+                return
+            self._start_update_download(info)
+
+        btn_row = ttk.Frame(foot)
+        btn_row.pack(fill=tk.X)
+        self._dlg_update_btn = ttk.Button(btn_row, text='立即更新', command=start_update)
+        self._dlg_update_btn.pack(side=tk.RIGHT, padx=(6, 0), ipadx=10)
+        ttk.Button(btn_row, text='稍后', command=close_dialog).pack(side=tk.RIGHT, padx=6)
+        ttk.Button(btn_row, text='打开下载页', command=open_page).pack(side=tk.RIGHT)
+
+        ttk.Label(foot, textvariable=self._dlg_status,
+                  style='Muted.TLabel', wraplength=520,
+                  justify=tk.LEFT).pack(fill=tk.X, pady=(6, 0))
+
+        dlg.protocol('WM_DELETE_WINDOW', close_dialog)
+
+    def _start_update_download(self, info):
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self._dlg_update_btn.configure(state=tk.DISABLED)
+        except Exception:
+            pass
+        try:
+            self._dlg_progress.pack(fill=tk.X, pady=(4, 2))
+            self._dlg_progress['value'] = 0
+        except Exception:
+            pass
+        self._dlg_status.set('正在下载新版本…')
+        self.status_var.set(f'正在下载 v{info["latest"]} …')
+        threading.Thread(target=self._update_download_worker, args=(info,),
+                         daemon=True).start()
+
+    def _update_download_worker(self, info):
+        last = [0.0]
+
+        def cb(done, total):
+            # 限流，别把事件队列灌爆
+            now = time.time()
+            if now - last[0] >= 0.15 or (total and done >= total):
+                last[0] = now
+                self.events.put(('update_progress', done, total))
+
+        try:
+            path = updater.download_update(info, progress_cb=cb)
+            self.events.put(('update_downloaded', path, info))
+        except Exception as e:
+            self.events.put(('update_download_err', str(e)))
+
+    def _on_update_progress(self, done, total):
+        try:
+            if total:
+                pct = min(100.0, done * 100.0 / total)
+                self._dlg_progress['value'] = pct
+                self._dlg_status.set(
+                    f'正在下载新版本… {done / 1048576:.1f} / {total / 1048576:.1f} MB'
+                    f'（{pct:.0f}%）')
+                self.status_var.set(f'下载新版本：{pct:.0f}%')
+            else:
+                self._dlg_progress['value'] = 0
+                self._dlg_status.set(f'正在下载新版本… {done / 1048576:.1f} MB')
+        except Exception:
+            pass
+
+    def _on_update_downloaded(self, path, info):
+        self._updating = False
+        try:
+            self._dlg_progress['value'] = 100
+            self._dlg_status.set('下载完成，正在校验并替换程序…')
+        except Exception:
+            pass
+        self.status_var.set('下载完成，正在替换为新版本…')
+        self.root.update_idletasks()
+
+        ok, msg, started = updater.apply_update(
+            path, on_log=lambda m: self.status_var.set(m))
+        if not ok:
+            self.status_var.set(f'更新失败：{msg}')
+            try:
+                self._dlg_status.set(f'更新失败：{msg}')
+                self._dlg_update_btn.configure(state=tk.NORMAL)
+            except Exception:
+                pass
+            messagebox.showerror(
+                '更新失败',
+                f'{msg}\n\n可以手动到发行页下载新版：\n{updater.RELEASES_PAGE}')
+            return
+
+        if started:
+            self._dlg_status.set('更新完成，正在重启…')
+            self.status_var.set('更新完成，正在重启…')
+            self.root.update_idletasks()
+            time.sleep(0.4)
+            self._on_close()          # 关掉旧进程，新版本已经在运行
+        else:
+            # 已替换但没能自动启动：提示用户手动打开
+            self._dlg_status.set(msg)
+            messagebox.showinfo(
+                '更新完成',
+                f'{msg}\n\n新版程序位置：\n{updater.current_exe()}\n\n请手动打开它。')
+            self._on_close()
+
+    def _on_update_download_err(self, msg):
+        self._updating = False
+        self.status_var.set(f'下载新版本失败：{msg}')
+        try:
+            self._dlg_status.set(f'下载失败：{msg}')
+            self._dlg_update_btn.configure(state=tk.NORMAL)
+            self._dlg_progress.pack_forget()
+        except Exception:
+            pass
+        messagebox.showerror('下载失败',
+                             f'{msg}\n\n可以手动到发行页下载：\n{updater.RELEASES_PAGE}')
 
     # =========================================================
     # 主题切换
@@ -1258,6 +1546,16 @@ class SimpleDownloaderGUI:
                     self._start_playback(ev[1], ev[2], ev[3])
                 elif kind == 'preview_err':
                     self.status_var.set(f"试听失败：{ev[1]}")
+                elif kind == 'update_checked':
+                    self._on_update_checked(ev[1])
+                elif kind == 'update_check_err':
+                    self._on_update_check_err(ev[1])
+                elif kind == 'update_progress':
+                    self._on_update_progress(ev[1], ev[2])
+                elif kind == 'update_downloaded':
+                    self._on_update_downloaded(ev[1], ev[2])
+                elif kind == 'update_download_err':
+                    self._on_update_download_err(ev[1])
         except queue.Empty:
             pass
         self._update_preview_label()
