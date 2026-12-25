@@ -112,6 +112,8 @@ downloads/
     ├── The Spectre - Alan Walker.mp3        # 音乐（无损时为 .flac）
     ├── The Spectre - Alan Walker.jpg        # 专辑封面
     ├── The Spectre - Alan Walker.lrc        # 歌词（原文一行、翻译另起一行）
+    ├── The Spectre - Alan Walker.拼音.lrc    # 拼音/罗马音歌词（有则保存）
+    ├── The Spectre - Alan Walker.yrc        # 逐字歌词（逐字时间，有则保存）
     ├── The Spectre - Alan Walker_mv.mp4     # 官方 MV（默认 `_mv` 后缀；同时下载 MV / MV 链接 / 仅MV 时有）
     └── The Spectre - Alan Walker.info.json  # 歌曲元数据
 ```
@@ -130,7 +132,7 @@ downloads/
 [00:11.87]在我呼喊你名字你是否能够听见
 ```
 
-取消勾选「翻译另起一行」后，`.lrc` 只保留原文（同样不带括号翻译）；勾选「写入元数据」时，嵌入音频标签的歌词与 `.lrc` 一致。
+取消勾选「翻译另起一行」后，`.lrc` 只保留原文（同样不带括号翻译）；勾选「写入元数据」时，嵌入音频标签的歌词与 `.lrc` 一致。歌词全部来自网易云原生接口：有拼音/罗马音时另存 `The Spectre - Alan Walker.拼音.lrc`，有逐字歌词时另存 `The Spectre - Alan Walker.yrc`（带逐字时间）。
 
 ---
 
@@ -200,7 +202,7 @@ downloads/
 | 下载速度慢 | 把「并发」调到 1–2 |
 | 封面或歌词缺失 | 部分歌曲本来就没有封面/歌词（纯音乐等），属正常 |
 | 歌词为空 | 同上，纯音乐/冷门歌可能没有 LRC |
-| API 来源 | 主数据源：祈杰 Meting-API（`https://api.qijieya.cn/meting/`）；歌词/专辑补充：保罗 API（`https://api.paugram.com/help/netease`）；搜索回退：网易云 `cloudsearch` |
+| API 来源 | 音频主数据源：祈杰 Meting-API（`https://api.qijieya.cn/meting/`）；歌词（原文/翻译/拼音/逐字）、专辑名、MV、搜索：网易云原生接口（`music.163.com/api/...`）；搜索回退：网易云 `cloudsearch` |
 | 检查更新失败 / 提示无法连接 GitHub | 需要能访问 `github.com`；稍后重试，或直接到发行页手动下载新 exe |
 | 更新时提示无法重命名 / 写入新版本 | 程序所在目录没有写入权限（如 `Program Files`），把 exe 移到桌面或有权限的文件夹再更新 |
 | 源码运行点「立即更新」不替换 | 正常现象：自动替换只支持打包后的 exe；源码运行请 `git pull` 或去发行页下载 |

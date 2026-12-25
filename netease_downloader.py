@@ -7,20 +7,23 @@
 - 批量下载（多线程）
 - 音乐 / 封面 / 歌词 统一文件名，每首歌一个文件夹
 - 音质选择（128k / 192k / 320k / FLAC无损）
- - MV 下载：歌曲可同时下载官方 MV（MP4），也可只下载 MV + 封面；
+- MV 下载：歌曲可同时下载官方 MV（MP4），也可只下载 MV + 封面；
    MV 文件名默认带 _mv 后缀（可关），避免和歌曲/歌词混淆
 - 可将封面、歌词、标题、歌手、专辑写入音频元数据（需 mutagen）
+- 歌词全部来自网易云原生接口：双语 .lrc + 拼音/罗马音 .拼音.lrc + 逐字 .yrc（有则保存）
 
 MV 接口（网易云音乐，全部需要 Referer: https://music.163.com/）：
   /api/cloudsearch/pc  type=1004 搜索 MV；type=1 搜索歌曲（含 mv 字段）
   /api/mv/detail?id=MV_ID        MV 详情 + brs（240/480/720/1080 -> MP4 直链）
   /api/v3/song/detail?c=[{"id":歌曲ID}]  歌曲详情，mv 字段为官方 MV ID（0 表示没有）
+  /api/song/lyric?id=歌曲ID&lv=1&kv=1&tv=-1&rv=1  歌词：原文 lrc / 翻译 tlyric / 拼音 romalrc
+  /api/song/lyric/v1?...&yrc=1    逐字歌词 yrc（JSON 行与逐字行混合）
 
 Meting-API（全部 GET，UTF-8）：
   type=song    单曲信息 -> [{name, artist, url, pic, lrc}]
   type=url     音频直链（br: 2000=FLAC / 320 / 192 / 128，流式直下）
   type=pic     封面图（id 用 song 返回的 pic 链接里的图片ID，cover: 300/500）
-  type=lrc     LRC 歌词文本
+  type=lrc     LRC 歌词文本（原生歌词接口失败时的兜底）
   type=search  搜索（id=关键词，limit/page）
 """
 
@@ -143,7 +146,7 @@ def split_bracket_translation(text):
 def build_bilingual_lyric(raw_lrc, clean_lrc='', sub_lrc='', include_translation=True):
     """生成干净的 LRC 歌词。
 
-    - 原文：优先用 clean_lrc（保罗 API 返回的不含括号翻译的原文）；
+    - 原文：优先用 clean_lrc（干净原文，不含括号翻译）；
       没有时从 raw_lrc 中拆掉行尾括号翻译作为原文。
     - 翻译：优先用 sub_lrc（带时间戳的翻译歌词），缺失时回退到
       raw_lrc 括号里拆出来的翻译。
@@ -155,7 +158,7 @@ def build_bilingual_lyric(raw_lrc, clean_lrc='', sub_lrc='', include_translation
     clean_meta, clean_entries = parse_lrc(clean_lrc)
     _, sub_entries = parse_lrc(sub_lrc)
 
-    # 从 qijieya 原始歌词中拆出括号翻译，并得到去掉翻译的原文
+    # 从原始歌词中拆出括号翻译，并得到去掉翻译的原文（兜底来源原文可能带行尾括号）
     paren_tr = {}
     stripped_entries = []
     for ms, tag, text in raw_entries:
@@ -208,10 +211,37 @@ def build_bilingual_lyric(raw_lrc, clean_lrc='', sub_lrc='', include_translation
     return '\n'.join(out) + '\n'
 
 
+def yrc_to_text(yrc):
+    """逐字歌词 yrc -> 可读文本。
+
+    yrc 是混合行格式：
+      - JSON 行（元数据行，如作词/作曲）：{"t":0,"c":[{"tx":"作词: "},...]}
+      - 逐字行（网易逐字时间格式）：[起始ms,时长ms](字起,字长,0)字...
+    JSON 行转成 [00:00.000]文字；逐字行原样保留（保留逐字时间信息）。
+    """
+    out = []
+    for line in (yrc or '').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('{'):
+            try:
+                j = json.loads(line)
+                txt = ''.join((seg.get('tx') or '') for seg in (j.get('c') or []))
+                if txt:
+                    out.append(f'[00:00.000]{txt}')
+                continue
+            except Exception:
+                pass
+        out.append(line)
+    return ('\n'.join(out) + '\n') if out else ''
+
+
 class NeteaseDownloader:
     API_BASE = "https://api.qijieya.cn/meting/"
-    # 专辑名 / 翻译歌词 / 封面备用图：qijieya 不提供这几个字段，用 paugram 补充（尽力而为）
-    META_SUPPLEMENT = "https://api.paugram.com/netease/"
+    # 歌词（原文/翻译/拼音/逐字）与专辑名、备用封面：全部走网易云原生接口，不依赖第三方
+    LYRIC_API = "https://music.163.com/api/song/lyric"       # 原文 + 翻译 + 拼音/罗马音（纯 LRC）
+    LYRIC_V1_API = "https://music.163.com/api/song/lyric/v1"  # 逐字歌词 yrc
 
     MV_DETAIL_API = "https://music.163.com/api/mv/detail"
     MV_SEARCH_API = "https://music.163.com/api/cloudsearch/pc"
@@ -435,13 +465,42 @@ class NeteaseDownloader:
         return '未知非音频内容'
 
     # ---------------- 网络 ----------------
+    def _fetch_native_lyric(self, song_id):
+        """网易云原生歌词接口：原文 / 翻译 / 拼音（romalrc）/ 逐字（yrc）。
+
+        返回 {'lyric', 'sub_lyric', 'pinyin_lyric', 'yrc'}，取不到的字段为空串（尽力而为）。
+        """
+        out = {'lyric': '', 'sub_lyric': '', 'pinyin_lyric': '', 'yrc': ''}
+        # 普通 LRC：tv=-1 取全部翻译版本，rv=1 取罗马音/拼音（romalrc）
+        try:
+            d = self._netease_get_json(
+                self.LYRIC_API,
+                params={'id': song_id, 'lv': 1, 'kv': 1, 'tv': -1, 'rv': 1},
+                timeout=15) or {}
+            out['lyric'] = ((d.get('lrc') or {}).get('lyric')) or ''
+            out['sub_lyric'] = ((d.get('tlyric') or {}).get('lyric')) or ''
+            out['pinyin_lyric'] = ((d.get('romalrc') or {}).get('lyric')) or ''
+        except Exception:
+            pass
+        # 逐字歌词（yrc）：v1 接口 + yrc=1
+        try:
+            d = self._netease_get_json(
+                self.LYRIC_V1_API,
+                params={'id': song_id, 'lv': 1, 'kv': 1, 'tv': -1,
+                        'rv': 1, 'yv': 1, 'yrc': 1},
+                timeout=15) or {}
+            out['yrc'] = ((d.get('yrc') or {}).get('lyric')) or ''
+        except Exception:
+            pass
+        return out
+
     def fetch_song_info(self, song_id):
-        """通过祈杰 Meting-API 获取歌曲信息 + 歌词文本。
+        """祈杰 Meting-API 取歌曲信息，歌词/专辑/备用封面取自网易云原生接口。
 
         返回 info dict：
           title / artist / album / link(音频直链) / cover(qijieya封面)
-          cover_fallback(备用封面) / lyric(qijieya原始LRC) /
-          clean_lyric(paugram无括号原文) / sub_lyric(翻译歌词)
+          cover_fallback(备用封面，v3详情) / lyric(原生原文LRC) /
+          sub_lyric(翻译tlyric) / pinyin_lyric(拼音romalrc) / yrc(逐字歌词)
         获取失败返回 None。
         """
         try:
@@ -468,32 +527,42 @@ class NeteaseDownloader:
             'lyric': '',
             'clean_lyric': '',
             'sub_lyric': '',
+            'pinyin_lyric': '',
+            'yrc': '',
             'source': 'qijieya',
         }
 
-        # 歌词文本
-        try:
-            r = self.session.get(self.API_BASE,
-                                 params={'type': 'lrc', 'id': song_id},
-                                 timeout=20)
-            if r.ok:
-                info['lyric'] = r.text or ''
-        except Exception:
-            pass
+        # 歌词：网易云原生接口（原文 + 翻译 + 拼音/罗马音 + 逐字），不依赖第三方
+        native = self._fetch_native_lyric(song_id)
+        info['lyric'] = native['lyric']
+        info['sub_lyric'] = native['sub_lyric']
+        info['pinyin_lyric'] = native['pinyin_lyric']
+        info['yrc'] = native['yrc']
 
-        # 补充：专辑名 / 翻译歌词 / 备用封面（qijieya 没有这些字段，失败不影响下载）
+        # 原生歌词为空（个别歌曲）时兜底回祈杰歌词接口
+        if not info['lyric']:
+            try:
+                r = self.session.get(self.API_BASE,
+                                     params={'type': 'lrc', 'id': song_id},
+                                     timeout=20)
+                if r.ok:
+                    info['lyric'] = r.text or ''
+            except Exception:
+                pass
+
+        # 专辑名 / 备用封面：网易云歌曲详情 v3（失败不影响下载）
         try:
-            r = self.session.get(self.META_SUPPLEMENT,
-                                 params={'id': song_id}, timeout=10)
-            d = r.json() or {}
-            if d.get('album'):
-                info['album'] = d['album']
-            if d.get('lyric'):
-                info['clean_lyric'] = d['lyric']
-            if d.get('sub_lyric'):
-                info['sub_lyric'] = d['sub_lyric']
-            if d.get('cover'):
-                info['cover_fallback'] = d['cover']
+            data = self._netease_get_json(
+                self.SONG_DETAIL_V3_API,
+                params={'c': json.dumps([{'id': int(song_id)}])}, timeout=15)
+            for s in (data.get('songs') or []):
+                if str(s.get('id')) == str(song_id):
+                    al = s.get('al') or s.get('album') or {}
+                    if al.get('name'):
+                        info['album'] = al['name']
+                    if al.get('picUrl'):
+                        info['cover_fallback'] = al['picUrl']
+                    break
         except Exception:
             pass
 
@@ -1139,6 +1208,24 @@ class NeteaseDownloader:
                 result['error'] = f'歌词保存失败: {e}'
                 return result
             audio_err = f'{audio_err}；歌词保存失败: {e}'
+
+        # 拼音/罗马音歌词（romalrc，外语歌常见；有则保存，失败不影响下载）
+        pinyin_text = (info.get('pinyin_lyric') or '').strip()
+        if pinyin_text:
+            try:
+                with open(folder / f"{base}.拼音.lrc", 'w', encoding='utf-8') as f:
+                    f.write(pinyin_text + '\n')
+            except Exception as e:
+                print(f"  ⚠ 拼音歌词保存失败: {e}")
+
+        # 逐字歌词（yrc，逐字时间；有则保存，失败不影响下载）
+        yrc_text = yrc_to_text(info.get('yrc') or '')
+        if yrc_text:
+            try:
+                with open(folder / f"{base}.yrc", 'w', encoding='utf-8') as f:
+                    f.write(yrc_text)
+            except Exception as e:
+                print(f"  ⚠ 逐字歌词保存失败: {e}")
 
         # 元数据（没有音频文件时跳过）
         if self.write_metadata and audio_ok and self.sniff_audio(music_path):
