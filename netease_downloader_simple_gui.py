@@ -7,6 +7,9 @@
   - 每首歌独立文件夹，音乐/封面/歌词统一文件名
   - 可选写入音频元数据（封面、歌词、标题、歌手、专辑）
   - 可选音质（128k / 192k / 320k / FLAC无损）
+ - MV 下载：可搜索 MV、粘贴 MV 链接只下 MV（MP4）+封面；歌曲可选同时下载官方关联 MV，
+   也可搜索歌曲后「只下载它的 MV」（不下载音乐）；MV 与音乐同文件夹，
+   文件名默认带 _mv 后缀（可关），避免 MV 和歌曲/歌词混淆
   - 试听：搜索结果 / 下载列表一键试听（本地文件优先，在线取回次之），暂停/停止/音量
   - 内容校验 + 一键清理坏文件
   - 右下角作者署名：头像（点击打开 B 站主页）+ By Vcode + GitHub 链接
@@ -50,6 +53,15 @@ QUALITY_LABELS = [
     ("192k（较高）", "192k"),
     ("320k（高品质）", "320k"),
     ("无损（FLAC）", "flac"),
+]
+
+# MV 清晰度偏好（实际不可用时由核心模块自动降级到最接近的可用档位）
+MV_QUALITY_LABELS = [
+    ("最高可用", "best"),
+    ("1080P", "1080"),
+    ("720P", "720"),
+    ("480P", "480"),
+    ("240P", "240"),
 ]
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -187,6 +199,11 @@ def apply_theme(root, style, dark, menus=()):
     _sc(style, 'TCheckbutton', background=c['bg'], foreground=c['fg'],
         indicatorbackground=c['field'], indicatorforeground=c['accent'])
     _sm(style, 'TCheckbutton',
+        background=[('active', c['bg'])],
+        indicatorbackground=[('selected', c['accent']), ('!selected', c['field'])])
+    _sc(style, 'TRadiobutton', background=c['bg'], foreground=c['fg'],
+        indicatorbackground=c['field'], indicatorforeground=c['accent'])
+    _sm(style, 'TRadiobutton',
         background=[('active', c['bg'])],
         indicatorbackground=[('selected', c['accent']), ('!selected', c['field'])])
 
@@ -443,21 +460,26 @@ class SimpleDownloaderGUI:
 
         # --- Tab 搜索 ---
         self.tab_search = ttk.Frame(self.notebook, padding=6)
-        self.notebook.add(self.tab_search, text="🔍 搜索歌名")
+        self.notebook.add(self.tab_search, text="🔍 搜索歌曲 / MV")
 
         sbar = ttk.Frame(self.tab_search)
         sbar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(sbar, text="歌名 / 歌手:").pack(side=tk.LEFT)
+        ttk.Label(sbar, text="关键词:").pack(side=tk.LEFT)
         self.search_entry = ttk.Entry(sbar)
         self.search_entry.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
         self.search_entry.bind('<Return>', lambda e: self.do_search())
+        self.search_kind_var = tk.StringVar(value='song')
+        ttk.Radiobutton(sbar, text="歌曲", value='song', variable=self.search_kind_var,
+                        command=self._on_search_kind).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Radiobutton(sbar, text="MV", value='mv', variable=self.search_kind_var,
+                        command=self._on_search_kind).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(sbar, text="搜索", command=self.do_search).pack(side=tk.LEFT, padx=2)
         ttk.Button(sbar, text="清空", command=lambda: self.search_entry.delete(0, tk.END)).pack(side=tk.LEFT)
         self.theme_btn = ttk.Button(
             sbar, text=self._theme_btn_text(), width=8, command=self.toggle_theme)
         self.theme_btn.pack(side=tk.LEFT, padx=(10, 0))
 
-        rres = ttk.LabelFrame(self.tab_search, text="搜索结果（双击添加到下载列表 / 可多选）", padding=4)
+        rres = ttk.LabelFrame(self.tab_search, text="搜索结果（双击添加到下载列表 / 可多选；MV 无试听）", padding=4)
         rres.pack(fill=tk.BOTH, expand=True)
 
         self.result_tree = ttk.Treeview(
@@ -479,38 +501,47 @@ class SimpleDownloaderGUI:
         self.result_menu.add_command(label="▶ 试听", command=self.preview_search)
         self.result_menu.add_separator()
         self.result_menu.add_command(label="添加到下载列表", command=self.add_from_search)
+        self.result_menu.add_command(label="只下载此歌曲的 MV（不下载音乐）",
+                                     command=self.add_mv_only_from_search)
         self.result_menu.add_command(label="复制歌曲链接", command=self.copy_song_link)
         self.result_tree.bind('<Button-3>', self.show_result_menu)
 
-        ttk.Button(self.tab_search, text="＋ 添加选中到下载列表（不切页）",
-                   command=self.add_from_search).pack(pady=6)
+        sbtns = ttk.Frame(self.tab_search)
+        sbtns.pack(fill=tk.X, pady=6)
+        ttk.Button(sbtns, text="＋ 添加选中到下载列表（不切页）",
+                   command=self.add_from_search).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        ttk.Button(sbtns, text="⬇ 仅下载选中歌曲的 MV",
+                   command=self.add_mv_only_from_search).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0))
 
         # --- Tab 手动添加 ---
         self.tab_manual = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.tab_manual, text="➕ 手动添加")
         mbar = ttk.Frame(self.tab_manual)
         mbar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(mbar, text="歌曲ID / 链接:").pack(side=tk.LEFT)
+        ttk.Label(mbar, text="歌曲/MV 链接:").pack(side=tk.LEFT)
         self.url_entry = ttk.Entry(mbar)
         self.url_entry.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
         self.url_entry.bind('<Return>', lambda e: self.add_song())
         ttk.Button(mbar, text="添加", command=self.add_song).pack(side=tk.LEFT, padx=2)
         ttk.Button(mbar, text="粘贴", command=self.paste_url).pack(side=tk.LEFT, padx=2)
         ttk.Label(self.tab_manual, style='Muted.TLabel',
-                  text="支持：纯数字ID、music.163.com/song?id=xxx、y.music.163.com 分享链接；可一次粘贴多行批量添加").pack(anchor='w')
+                  text="支持：纯数字歌曲ID、music.163.com/song?id=xxx、y.music.163.com 分享链接、MV 链接 music.163.com/mv?id=xxx；可一次粘贴多行批量添加").pack(anchor='w')
 
         # ---------- 中部：下载列表 ----------
         lf = ttk.LabelFrame(self.root, text="下载列表", padding=4)
         lf.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
-        cols = ('id', 'title', 'artist', 'status', 'progress')
+        cols = ('kind', 'id', 'title', 'artist', 'status', 'progress')
         self.tree = ttk.Treeview(lf, columns=cols, show='headings',
                                  height=7, selectmode='extended')
-        for c, t, w, a in (('id', 'ID', 90, tk.CENTER),
-                           ('title', '歌名', 230, tk.W),
-                           ('artist', '歌手', 150, tk.W),
-                           ('status', '状态', 190, tk.W),
-                           ('progress', '进度', 70, tk.CENTER)):
+        for c, t, w, a in (('kind', '类型', 48, tk.CENTER),
+                           ('id', 'ID', 84, tk.CENTER),
+                           ('title', '歌名 / MV', 210, tk.W),
+                           ('artist', '歌手', 130, tk.W),
+                           ('status', '状态', 185, tk.W),
+                           ('progress', '进度', 60, tk.CENTER)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor=a)
         self.tree.pack(fill=tk.BOTH, expand=True, side=tk.LEFT)
@@ -564,6 +595,22 @@ class SimpleDownloaderGUI:
         ttk.Spinbox(opts, from_=1, to=8, width=4,
                     textvariable=self.jobs_var).pack(side=tk.LEFT, padx=4)
 
+        # MV 选项：歌曲行可选同时下载官方关联 MV；MV 行始终下载视频+封面
+        mvrow = ttk.Frame(bottom)
+        mvrow.pack(fill=tk.X, pady=2)
+        self.mv_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(mvrow, text="歌曲同时下载官方 MV（MP4）",
+                        variable=self.mv_var).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(mvrow, text="MV 清晰度:").pack(side=tk.LEFT)
+        self.mv_quality_var = tk.StringVar(value="最高可用")
+        ttk.Combobox(mvrow, textvariable=self.mv_quality_var, state='readonly',
+                     width=9, values=[q[0] for q in MV_QUALITY_LABELS]).pack(side=tk.LEFT, padx=(4, 12))
+        self.mv_suffix_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(mvrow, text="MV 文件名加 _mv 后缀",
+                        variable=self.mv_suffix_var).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(mvrow, style='Muted.TLabel',
+                  text="同文件夹 · 自动选清晰度").pack(side=tk.LEFT)
+
         # 第三行：试听控制
         prow = ttk.Frame(bottom)
         prow.pack(fill=tk.X, pady=2)
@@ -612,7 +659,7 @@ class SimpleDownloaderGUI:
         # 版本号 + 检查更新（在署名左侧）
         self._build_update_bar(sbar2)
 
-        self.status_var = tk.StringVar(value="就绪 — 搜索歌名或粘贴链接添加歌曲，然后点「一键开始下载」")
+        self.status_var = tk.StringVar(value="就绪 — 搜索歌名/MV，或粘贴链接添加，然后点「一键开始下载」")
         ttk.Label(sbar2, textvariable=self.status_var, style='Status.TLabel',
                   anchor=tk.W, padding=(8, 3)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -976,12 +1023,43 @@ class SimpleDownloaderGUI:
         kw = self.search_entry.get().strip()
         if not kw:
             return
+        kind = self.search_kind_var.get() or 'song'
         self.result_tree.delete(*self.result_tree.get_children())
         self.search_results.clear()
-        self.status_var.set(f"正在搜索：{kw} …")
-        threading.Thread(target=self._search_worker, args=(kw,), daemon=True).start()
+        self.status_var.set(f"正在搜索{' MV' if kind == 'mv' else ''}：{kw} …")
+        threading.Thread(target=self._search_worker, args=(kw, kind), daemon=True).start()
 
-    def _search_worker(self, kw):
+    def _on_search_kind(self):
+        self.result_tree.delete(*self.result_tree.get_children())
+        self.search_results.clear()
+        if self.search_kind_var.get() == 'mv':
+            self.result_tree.heading('album', text='播放热度')
+            self.status_var.set("MV 搜索：输入歌名/歌手/MV 名，搜索结果双击即可加入下载列表")
+        else:
+            self.result_tree.heading('album', text='专辑')
+            self.status_var.set("歌曲搜索：输入歌名或歌手，搜索结果双击即可加入下载列表")
+
+    def _search_worker(self, kw, kind='song'):
+        if kind == 'mv':
+            try:
+                mvs = NeteaseDownloader.search_mv(kw, limit=30)
+                results = [{
+                    'id': m['id'],
+                    'title': m['title'],
+                    'artist': m['artist'],
+                    'album': (f"播放 {m['play_count']:,}" if m.get('play_count') else '—'),
+                    'duration': NeteaseDownloader._fmt_ms(m.get('duration') or 0),
+                    'cover': m.get('cover') or '',
+                    'kind': 'mv',
+                } for m in mvs]
+                if results:
+                    self.events.put(('search_ok', kind, results))
+                else:
+                    self.events.put(('search_err', '没有找到相关 MV，换个关键词试试（例如歌手名 + 歌名）'))
+            except Exception as e:
+                self.events.put(('search_err', f'MV 搜索失败：{e}'))
+            return
+
         # 主源：祈杰 Meting-API；被限流/无结果时回退网易云搜索（元数据更全）
         results, err = [], None
         try:
@@ -1001,6 +1079,7 @@ class SimpleDownloaderGUI:
                         'artist': s.get('artist', ''),
                         'album': '—',
                         'duration': '—',
+                        'kind': 'song',
                     })
         except Exception as e:
             err = f'Meting-API: {e}'
@@ -1025,12 +1104,13 @@ class SimpleDownloaderGUI:
                                             for a in (s.get('ar') or [])),
                         'album': (s.get('al') or {}).get('name', ''),
                         'duration': f"{dt//60000}:{(dt % 60000)//1000:02d}",
+                        'kind': 'song',
                     })
             except Exception as e:
                 err = f'{err or ""}；网易云: {e}'.strip('；')
 
         if results:
-            self.events.put(('search_ok', results))
+            self.events.put(('search_ok', kind, results))
         else:
             self.events.put(('search_err', err or '搜索无结果'))
 
@@ -1043,10 +1123,38 @@ class SimpleDownloaderGUI:
             idx = self.result_tree.index(item)
             if 0 <= idx < len(self.search_results):
                 s = self.search_results[idx]
-                if self._add_row(s['id'], s['title'], s['artist']):
+                if self._add_row(s['id'], s['title'], s['artist'],
+                                 kind=s.get('kind', 'song')):
                     added += 1
         # 不切页，只提示
-        self.status_var.set(f"已添加 {added} 首到下载列表" if added else "所选歌曲已在列表中")
+        unit = '个 MV' if self.search_kind_var.get() == 'mv' else '首'
+        self.status_var.set(f"已添加 {added} {unit}到下载列表" if added else "所选条目已在列表中")
+
+    def add_mv_only_from_search(self):
+        """搜索结果右键/按钮：只下载选中歌曲的关联 MV（不下载音乐/歌词）"""
+        sel = self.result_tree.selection()
+        if not sel:
+            self.status_var.set("请先在搜索结果中选中歌曲")
+            return
+        added = 0
+        for item in sel:
+            idx = self.result_tree.index(item)
+            if 0 <= idx < len(self.search_results):
+                s = self.search_results[idx]
+                if s.get('kind', 'song') != 'song':
+                    continue
+                if self._add_row(s['id'], s['title'], s['artist'],
+                                 kind='song-mv'):
+                    added += 1
+                    threading.Thread(target=self._fill_info,
+                                     args=(s['id'], 'song-mv'),
+                                     daemon=True).start()
+        if added:
+            self.status_var.set(
+                f"已添加 {added} 个「仅下载 MV」任务（下载时解析官方 MV，"
+                "没有关联 MV 的会提示）")
+        else:
+            self.status_var.set("所选条目已在列表中（或不是歌曲）")
 
     def copy_song_link(self):
         sel = self.result_tree.selection()
@@ -1054,7 +1162,11 @@ class SimpleDownloaderGUI:
             return
         idx = self.result_tree.index(sel[0])
         if 0 <= idx < len(self.search_results):
-            link = f"https://music.163.com/song?id={self.search_results[idx]['id']}"
+            s = self.search_results[idx]
+            if s.get('kind') == 'mv':
+                link = f"https://music.163.com/mv?id={s['id']}"
+            else:
+                link = f"https://music.163.com/song?id={s['id']}"
             self.root.clipboard_clear()
             self.root.clipboard_append(link)
             self.status_var.set(f"已复制：{link}")
@@ -1082,6 +1194,9 @@ class SimpleDownloaderGUI:
         idx = self.result_tree.index(sel[0])
         if 0 <= idx < len(self.search_results):
             s = self.search_results[idx]
+            if s.get('kind') == 'mv':
+                self.status_var.set("试听：MV 不支持试听，可直接加入下载列表下载视频；歌曲可试听")
+                return
             self._preview_song(s['id'], f"{s['title']} - {s['artist']}")
 
     def preview_list(self):
@@ -1090,6 +1205,9 @@ class SimpleDownloaderGUI:
             self.status_var.set("试听：请先在下载列表中选中一首")
             return
         r = self.rows[uids[0]]
+        if r.get('kind') == 'mv':
+            self.status_var.set("试听：MV 不支持试听，可直接下载视频；歌曲可试听")
+            return
         self._preview_song(r['id'], f"{r['title']} - {r['artist']}")
 
     def preview_selected(self):
@@ -1252,37 +1370,63 @@ class SimpleDownloaderGUI:
         lines = [l.strip() for l in raw.splitlines() if l.strip()]
         added = 0
         for line in lines:
+            # 先识别 MV 链接；纯数字仍按歌曲 ID
+            if NeteaseDownloader.is_mv_link(line):
+                mid = NeteaseDownloader.extract_mv_id(line)
+                if not mid:
+                    messagebox.showwarning("无效输入", f"无法识别 MV 链接：{line}")
+                    continue
+                if self._add_row(mid, "获取中…", "", kind='mv'):
+                    added += 1
+                    threading.Thread(target=self._fill_info, args=(mid, 'mv'), daemon=True).start()
+                continue
             sid = NeteaseDownloader.extract_song_id(line)
             if not sid:
                 messagebox.showwarning("无效输入", f"无法识别：{line}")
                 continue
-            if self._add_row(sid, "获取中…", ""):
+            if self._add_row(sid, "获取中…", "", kind='song'):
                 added += 1
-                threading.Thread(target=self._fill_info, args=(sid,), daemon=True).start()
+                threading.Thread(target=self._fill_info, args=(sid, 'song'), daemon=True).start()
         if added:
             self.url_entry.delete(0, tk.END)
-            self.status_var.set(f"已添加 {added} 首")
+            self.status_var.set(f"已添加 {added} 项到下载列表")
 
-    def _add_row(self, song_id, title, artist):
+    def _add_row(self, song_id, title, artist, kind='song'):
+        """加入下载列表。kind: 'song'（歌曲，可配合"同时下载官方 MV"）或 'mv'（只下 MV+封面）。"""
         for r in self.rows.values():
-            if r['id'] == song_id:
+            if r['id'] == song_id and r.get('kind', 'song') == kind:
                 return False
         uid = str(self.next_uid)
         self.next_uid += 1
         self.rows[uid] = {'id': song_id, 'title': title, 'artist': artist,
-                          'status': '待下载', 'progress': 0, 'state': 'pending'}
+                          'kind': kind, 'status': '待下载', 'progress': 0,
+                          'state': 'pending'}
         self.tree.insert('', tk.END, iid=uid,
-                         values=(song_id, title, artist, '待下载', '0%'))
+                         values=(self._kind_label(kind), song_id, title, artist,
+                                 '待下载', '0%'))
         return True
 
-    def _fill_info(self, song_id):
+    @staticmethod
+    def _kind_label(kind):
+        if kind == 'mv':
+            return 'MV'
+        if kind == 'song-mv':
+            return '仅MV'
+        return '歌曲'
+
+    def _fill_info(self, song_id, kind='song'):
         try:
+            if kind == 'mv':
+                d = NeteaseDownloader.fetch_mv_detail(song_id)
+                self.events.put(('info', song_id, kind,
+                                 d.get('title') or '未知', d.get('artist') or '未知'))
+                return
             r = __import__('requests').get(
                 "https://api.qijieya.cn/meting/",
                 params={'type': 'song', 'id': song_id}, timeout=15)
             d = r.json()
             item = d[0] if isinstance(d, list) and d else {}
-            self.events.put(('info', song_id,
+            self.events.put(('info', song_id, kind,
                              item.get('name') or '未知',
                              item.get('artist') or '未知'))
         except Exception:
@@ -1332,7 +1476,8 @@ class SimpleDownloaderGUI:
         if not r:
             return
         try:
-            self.tree.item(uid, values=(r['id'], r['title'], r['artist'],
+            self.tree.item(uid, values=(self._kind_label(r.get('kind', 'song')),
+                                        r['id'], r['title'], r['artist'],
                                         r['status'], f"{int(r['progress'])}%"))
         except tk.TclError:
             pass
@@ -1347,6 +1492,13 @@ class SimpleDownloaderGUI:
                 return code
         return '128k'
 
+    def _mv_quality_code(self):
+        label = self.mv_quality_var.get()
+        for lb, code in MV_QUALITY_LABELS:
+            if lb == label:
+                return code
+        return 'best'
+
     def start_all(self):
         # 只处理「未完成」和「之前失败（可重试）」的行；
         # 已完成、下载中、无版权/VIP 的行不再重复下
@@ -1355,11 +1507,11 @@ class SimpleDownloaderGUI:
         if not uids and self.rows:
             done = sum(1 for r in self.rows.values() if r.get('state') == 'done')
             na = sum(1 for r in self.rows.values() if r.get('state') == 'unavailable')
-            msg = "所有歌曲都已处理过，无需重复下载"
+            msg = "所有条目都已处理过，无需重复下载"
             if done or na:
-                msg += f"\n（已完成 {done} 首"
+                msg += f"\n（已完成 {done} 项"
                 if na:
-                    msg += f"，无版权/VIP {na} 首"
+                    msg += f"，无版权/VIP {na} 项"
                 msg += "）"
             messagebox.showinfo("提示", msg)
             return
@@ -1388,20 +1540,25 @@ class SimpleDownloaderGUI:
         self.progress_var.set(0)
 
         jobs = max(1, int(self.jobs_var.get()))
-        self.status_var.set(f"开始下载 {len(uids)} 首，并发 {jobs} …")
+        self.status_var.set(f"开始下载 {len(uids)} 项，并发 {jobs} …")
 
         self.worker = threading.Thread(
             target=self._download_worker,
             args=(uids, jobs, self.output_dir.get(), self._quality_code(),
-                  self.meta_var.get(), self.sublyric_var.get()),
+                  self.meta_var.get(), self.sublyric_var.get(),
+                  self.mv_var.get(), self._mv_quality_code(),
+                  self.mv_suffix_var.get()),
             daemon=True)
         self.worker.start()
 
-    def _download_worker(self, uids, jobs, out_dir, quality, meta, sublyric):
+    def _download_worker(self, uids, jobs, out_dir, quality, meta, sublyric,
+                         download_mv=False, mv_quality='best', mv_suffix=True):
         try:
             dl = NeteaseDownloader(
                 output_dir=out_dir, max_workers=jobs, quality=quality,
-                write_metadata=meta, include_sub_lyric=sublyric)
+                write_metadata=meta, include_sub_lyric=sublyric,
+                download_mv=download_mv, mv_quality=mv_quality,
+                mv_suffix='_mv' if mv_suffix else '')
         except Exception as e:
             self.events.put(('done', 0, len(uids), str(e)))
             return
@@ -1409,14 +1566,18 @@ class SimpleDownloaderGUI:
         total = len(uids)
         state = {'done': 0, 'ok': 0}
         lock = threading.Lock()
+        cancel_event = threading.Event()
+        dl.cancel_event = cancel_event
 
         def task(uid):
             if self.stop_event.is_set():
+                cancel_event.set()
                 return
             r = self.rows.get(uid)
             if not r:
                 return
             song_id = r['id']
+            kind = r.get('kind', 'song')
 
             def status_cb(text):
                 self.events.put(('status', uid, text))
@@ -1425,14 +1586,42 @@ class SimpleDownloaderGUI:
             self.events.put(('status', uid, '开始…'))
             ok, msg = False, '失败'
             try:
-                result = dl.process_song(song_id, status_cb=status_cb)
-                ok = bool(result.get('success'))
-                if ok:
-                    msg = f"完成 [{result['quality']}]"
+                if kind == 'mv':
+                    result = dl.process_mv(song_id, status_cb=status_cb)
+                    ok = bool(result.get('success'))
+                    if ok:
+                        msg = f"完成（MV {result.get('quality') or '—'}P）"
+                    else:
+                        msg = result.get('error') or 'MV 下载失败'
+                elif kind == 'song-mv':
+                    # 搜索歌曲 → 只下它的关联 MV：不下载音乐/歌词，
+                    # 文件夹沿用「歌名 - 歌手 [歌曲ID]」，MV 文件带 _mv 后缀
+                    status_cb('查询关联 MV')
+                    mv_id = dl.find_song_mv_id(song_id)
+                    if not mv_id:
+                        ok, msg = False, '这首歌没有关联官方 MV'
+                    else:
+                        result = dl.process_mv(mv_id, status_cb=status_cb,
+                                               companion_song_id=song_id)
+                        ok = bool(result.get('success'))
+                        if ok:
+                            msg = f"完成（MV {result.get('quality') or '—'}P）"
+                        else:
+                            msg = result.get('error') or 'MV 下载失败'
                 else:
-                    msg = result.get('error') or '失败'
-                    if result.get('folder'):
-                        msg += '；封面/歌词已保存'
+                    result = dl.process_song(song_id, status_cb=status_cb)
+                    ok = bool(result.get('success'))
+                    if ok:
+                        msg = f"完成 [{result['quality']}]"
+                        if result.get('mv_requested'):
+                            if result.get('mv'):
+                                msg += f" + MV {result.get('mv_quality') or '—'}P"
+                            elif result.get('mv_error'):
+                                msg += f"；MV 未下载：{result['mv_error']}"
+                    else:
+                        msg = result.get('error') or '失败'
+                        if result.get('folder'):
+                            msg += '；封面/歌词已保存'
             except Exception as e:
                 # 单首异常不能拖垮整个下载线程
                 ok, msg = False, f'异常: {e}'
@@ -1455,7 +1644,7 @@ class SimpleDownloaderGUI:
     def stop_download(self):
         if self.is_downloading:
             self.stop_event.set()
-            self.status_var.set("正在停止…（等待当前任务结束）")
+            self.status_var.set("正在停止…（等待当前任务结束，进行中的 MV 会立即中断）")
 
     def download_done(self, ok, total, error):
         self.is_downloading = False
@@ -1482,23 +1671,24 @@ class SimpleDownloaderGUI:
                 kind = ev[0]
 
                 if kind == 'search_ok':
-                    results = ev[1]
+                    _, res_kind, results = ev
                     self.search_results = results
                     self.result_tree.delete(*self.result_tree.get_children())
+                    self.result_tree.heading('album', text='播放热度' if res_kind == 'mv' else '专辑')
                     for s in results:
                         self.result_tree.insert(
                             '', tk.END,
                             values=(s['title'], s['artist'], s['album'], s['duration']))
                     self.status_var.set(
-                        f"搜索完成，共 {len(results)} 条结果（双击添加）"
+                        f"搜索完成，共 {len(results)} 条{' MV' if res_kind == 'mv' else '歌曲'}结果（双击添加）"
                         if results else "搜索完成，没有找到结果")
                 elif kind == 'search_err':
                     self.status_var.set(f"搜索失败：{ev[1]}")
                     messagebox.showerror("搜索失败", ev[1])
                 elif kind == 'info':
-                    _, sid, title, artist = ev
+                    _, sid, item_kind, title, artist = ev
                     for uid, r in self.rows.items():
-                        if r['id'] == sid:
+                        if r['id'] == sid and r.get('kind', 'song') == item_kind:
                             r['title'], r['artist'] = title, artist
                             self._refresh_row(uid)
                 elif kind == 'status':
@@ -1540,8 +1730,8 @@ class SimpleDownloaderGUI:
                         self.status_var.set(f"清理完成：删除 {n} 个坏文件")
                         messagebox.showinfo(
                             "清理完成",
-                            f"已删除 {n} 个坏文件（下载到网页的假音频）\n"
-                            "对应歌曲重新下载即可，无版权/VIP歌曲仍会失败")
+                            f"已删除 {n} 个坏文件（下载到网页的假音频/无效视频）\n"
+                            "对应歌曲/MV 重新下载即可，无版权/VIP 内容仍会失败")
                 elif kind == 'preview_ready':
                     self._start_playback(ev[1], ev[2], ev[3])
                 elif kind == 'preview_err':

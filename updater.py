@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APP_VERSION = '1.0.3'
+APP_VERSION = '1.0.5'
 GITHUB_REPO = 'vcode114-ux/netease-music-downloader'
 # 默认走官方 GitHub；可用环境变量改到镜像/测试服务器（NMD_UPDATE_API / NMD_UPDATE_WEB）
 _GITHUB_WEB = (os.environ.get('NMD_UPDATE_WEB') or 'https://github.com').rstrip('/')

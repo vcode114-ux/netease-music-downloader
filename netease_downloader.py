@@ -7,7 +7,14 @@
 - 批量下载（多线程）
 - 音乐 / 封面 / 歌词 统一文件名，每首歌一个文件夹
 - 音质选择（128k / 192k / 320k / FLAC无损）
+ - MV 下载：歌曲可同时下载官方 MV（MP4），也可只下载 MV + 封面；
+   MV 文件名默认带 _mv 后缀（可关），避免和歌曲/歌词混淆
 - 可将封面、歌词、标题、歌手、专辑写入音频元数据（需 mutagen）
+
+MV 接口（网易云音乐，全部需要 Referer: https://music.163.com/）：
+  /api/cloudsearch/pc  type=1004 搜索 MV；type=1 搜索歌曲（含 mv 字段）
+  /api/mv/detail?id=MV_ID        MV 详情 + brs（240/480/720/1080 -> MP4 直链）
+  /api/v3/song/detail?c=[{"id":歌曲ID}]  歌曲详情，mv 字段为官方 MV ID（0 表示没有）
 
 Meting-API（全部 GET，UTF-8）：
   type=song    单曲信息 -> [{name, artist, url, pic, lrc}]
@@ -49,6 +56,12 @@ QUALITY_MAP = {
 
 AUDIO_EXTS = ('.mp3', '.flac', '.m4a', '.aac', '.wav', '.ogg')
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
+MV_EXTS = ('.mp4',)
+MV_QUALITY_CHOICES = ('best', '1080', '720', '480', '240')
+_NETEASE_HEADERS = {
+    'User-Agent': UA,
+    'Referer': 'https://music.163.com/',
+}
 
 
 # ---------------- LRC 双语歌词处理 ----------------
@@ -200,17 +213,29 @@ class NeteaseDownloader:
     # 专辑名 / 翻译歌词 / 封面备用图：qijieya 不提供这几个字段，用 paugram 补充（尽力而为）
     META_SUPPLEMENT = "https://api.paugram.com/netease/"
 
+    MV_DETAIL_API = "https://music.163.com/api/mv/detail"
+    MV_SEARCH_API = "https://music.163.com/api/cloudsearch/pc"
+    SONG_DETAIL_V3_API = "https://music.163.com/api/v3/song/detail"
+
     def __init__(self, output_dir="downloads", max_workers=3,
-                 quality="128k", write_metadata=True, include_sub_lyric=True):
+                 quality="128k", write_metadata=True, include_sub_lyric=True,
+                 download_mv=False, mv_quality="best", mv_suffix="_mv"):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.max_workers = max_workers
         self.quality = quality
         self.write_metadata = write_metadata
         self.include_sub_lyric = include_sub_lyric
+        self.download_mv = bool(download_mv)
+        self.mv_quality = mv_quality if mv_quality in MV_QUALITY_CHOICES else 'best'
+        # MV 文件名后缀（默认 _mv）：MV 视频/封面/info 与歌曲三件套区分；
+        # 传 '' 可关闭，回到与音乐同名的老行为
+        self.mv_suffix = mv_suffix if isinstance(mv_suffix, str) else '_mv'
         self.session = requests.Session()
         self.session.headers.update({'User-Agent': UA})
         self.last_error = None
+        # 可选的取消事件（threading.Event）：置位后大文件（MV）会尽快停止并清理 .part
+        self.cancel_event = None
 
     # ---------------- 工具方法 ----------------
     @staticmethod
@@ -239,10 +264,50 @@ class NeteaseDownloader:
         return None
 
     @staticmethod
+    def extract_mv_id(text):
+        """从数字MV ID / 网易云 MV 链接中提取 MV ID。
+
+        支持：
+          - 纯数字（MV 模式下手动输入时按 MV ID 理解）
+          - https://music.163.com/mv?id=5436706
+          - https://music.163.com/#/mv?id=5436706
+          - https://music.163.com/mv/5436706
+          - https://y.music.163.com/m/mv?id=5436706
+        普通歌曲链接返回 None（避免把歌曲 ID 当成 MV ID）。
+        """
+        text = (text or '').strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return text
+        patterns = [
+            r'music\.163\.com[^\s]*?/mv/(\d+)',
+            r'music\.163\.com[^\s]*?/mv(?:[/?#][^\s]*?)?[?&]id=(\d+)',
+        ]
+        for p in patterns:
+            m = re.search(p, text)
+            if m:
+                return m.group(1)
+        return None
+
+    @staticmethod
+    def is_mv_link(text):
+        """文本看起来是不是网易云 MV 链接"""
+        return bool(re.search(r'(?:music\.163\.com|y\.music\.163\.com)[^\s]*?/mv(?:[/?#]|$)', text or ''))
+
+    @staticmethod
     def sanitize_filename(name):
         name = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', str(name))
         name = name.strip('. ')
         return name[:180] or 'unknown'
+
+    @staticmethod
+    def _fmt_ms(ms):
+        try:
+            s = max(0, int(int(ms) / 1000))
+        except Exception:
+            return '—'
+        return f"{s // 60}:{s % 60:02d}"
 
     @staticmethod
     def _ext_from_url(url, allowed, default):
@@ -297,6 +362,57 @@ class NeteaseDownloader:
             return '.gif'
         if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
             return '.webp'
+        return None
+
+    @staticmethod
+    def sniff_video(path):
+        """识别是否为 MP4 视频（ftyp + moov 内含 vide 视频轨）；不是视频返回 None。
+
+        纯音频 .m4a（只有 soun 轨）不会被误判为 MV。
+        """
+        try:
+            total = os.path.getsize(path)
+            with open(path, 'rb') as f:
+                head = f.read(12)
+                if len(head) < 12 or head[4:8] != b'ftyp':
+                    return None
+                pos = 0
+                moov = None
+                while pos + 8 <= total:
+                    f.seek(pos)
+                    hdr = f.read(16)
+                    if len(hdr) < 8:
+                        break
+                    size = int.from_bytes(hdr[:4], 'big')
+                    typ = hdr[4:8]
+                    hdr_len = 8
+                    if size == 1:
+                        if len(hdr) < 16:
+                            break
+                        size = int.from_bytes(hdr[8:16], 'big')
+                        hdr_len = 16
+                    elif size == 0:
+                        size = total - pos
+                    if size < hdr_len:
+                        break
+                    if typ == b'moov':
+                        f.seek(pos + hdr_len)
+                        moov = f.read(size - hdr_len)
+                        break
+                    pos += size
+                if not moov:
+                    return None
+                # hdlr 负载：version/flags(4) + pre_defined(4) + handler_type(4)
+                idx = 0
+                while True:
+                    i = moov.find(b'hdlr', idx)
+                    if i < 0:
+                        break
+                    if i + 16 <= len(moov) and moov[i + 12:i + 16] == b'vide':
+                        return 'mp4'
+                    idx = i + 4
+        except Exception:
+            return None
         return None
 
     @staticmethod
@@ -393,21 +509,155 @@ class NeteaseDownloader:
         url = f"{self.API_BASE}?type=url&id={song_id}&br={br}"
         return url, self.quality, None
 
+    # ---------------- MV（网易云官方接口） ----------------
+    @classmethod
+    def _netease_get_json(cls, url, params=None, timeout=20):
+        """带 Referer 的网易云 GET，返回解析后的 JSON；失败抛异常（无状态，可当静态工具用）"""
+        resp = requests.get(url, params=params, headers=dict(_NETEASE_HEADERS), timeout=timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    @classmethod
+    def search_mv(cls, keyword, limit=30):
+        """搜索 MV，返回列表：id/title/artist/cover/duration(ms)/play_count/desc/publish_time"""
+        keyword = (keyword or '').strip()
+        if not keyword:
+            return []
+        data = cls._netease_get_json(
+            cls.MV_SEARCH_API,
+            params={'s': keyword, 'type': 1004, 'limit': limit, 'offset': 0},
+            timeout=20)
+        if data.get('code') != 200:
+            raise RuntimeError(data.get('message') or f"接口返回 code={data.get('code')}")
+        mvs = ((data.get('result') or {}).get('mvs') or [])
+        out = []
+        for m in mvs:
+            artists = m.get('artists') or []
+            artist = m.get('artistName') or ', '.join(
+                a.get('name', '') for a in artists if a.get('name')) or '未知'
+            out.append({
+                'id': str(m.get('id')),
+                'title': m.get('name') or '未知',
+                'artist': artist,
+                'cover': m.get('cover') or '',
+                'duration': m.get('duration') or 0,
+                'play_count': m.get('playCount') or 0,
+                'desc': m.get('desc') or m.get('briefDesc') or '',
+                'publish_time': m.get('publishTime') or '',
+            })
+        return out
+
+    @classmethod
+    def fetch_mv_detail(cls, mv_id):
+        """获取 MV 详情（含各清晰度 MP4 地址）。失败抛 RuntimeError。"""
+        try:
+            data = cls._netease_get_json(cls.MV_DETAIL_API, params={'id': mv_id}, timeout=20)
+        except Exception as e:
+            raise RuntimeError(f'获取 MV 详情失败: {e}')
+        if data.get('code') != 200 or not data.get('data'):
+            raise RuntimeError(f"MV {mv_id} 不存在或已下架（code={data.get('code')}）")
+        d = data['data']
+        brs = {str(k): v for k, v in (d.get('brs') or {}).items() if v}
+        artists = d.get('artists') or []
+        artist = d.get('artistName') or ', '.join(
+            a.get('name', '') for a in artists if a.get('name')) or '未知'
+        return {
+            'id': str(d.get('id') or mv_id),
+            'title': d.get('name') or '未知',
+            'artist': artist,
+            'cover': d.get('cover') or '',
+            'duration': d.get('duration') or 0,
+            'play_count': d.get('playCount') or 0,
+            'desc': d.get('desc') or d.get('briefDesc') or '',
+            'publish_time': d.get('publishTime') or '',
+            'brs': brs,
+        }
+
+    @staticmethod
+    def resolve_mv_url(brs, preferred='best'):
+        """按偏好选清晰度，返回 (清晰度, 地址)。偏好不存在时自动降/升到可用清晰度。
+
+        preferred: 'best'（默认，取最高清晰度）或 '1080'/'720'/'480'/'240'。
+        """
+        preferred = preferred or 'best'
+        avail = {}
+        for k, v in (brs or {}).items():
+            if not v:
+                continue
+            try:
+                avail[int(k)] = str(v)
+            except Exception:
+                continue
+        if not avail:
+            return None, None
+        levels = sorted(avail.keys(), reverse=True)
+        if preferred == 'best':
+            return str(levels[0]), avail[levels[0]]
+        try:
+            want = int(preferred)
+        except Exception:
+            want = levels[0]
+        if want in avail:
+            return str(want), avail[want]
+        # 优先向下取最接近的一档，其次向上
+        lower = [lv for lv in levels if lv < want]
+        chosen = max(lower) if lower else min(levels)
+        return str(chosen), avail[chosen]
+
+    @classmethod
+    def find_song_mv_id(cls, song_id, info=None):
+        """查询歌曲关联的官方 MV ID；没有关联 MV 返回 None。
+
+        仅当网易云歌曲详情（v3）里的 mv 字段 > 0 时才算命中，不做模糊匹配，
+        避免把翻唱/同名 MV 当成官方 MV。
+        """
+        try:
+            data = cls._netease_get_json(
+                cls.SONG_DETAIL_V3_API,
+                params={'c': json.dumps([{'id': int(song_id)}])},
+                timeout=15)
+            songs = data.get('songs') or []
+            for s in songs:
+                if str(s.get('id')) == str(song_id):
+                    mv = s.get('mv') or 0
+                    return str(mv) if int(mv) > 0 else None
+        except Exception:
+            pass
+        return None
+
     def download_file(self, url, filepath, desc, progress_cb=None, chunk=65536,
-                      expect_audio=False):
+                      expect_audio=False, expect_video=False, timeout=60,
+                      headers=None, cancel_event=None, save_cover=False):
+        """流式下载 + 校验。expect_video=True 时校验 MP4 并报告 MB 进度。
+
+        progress_cb(percent) 音频 / progress_cb(percent, done_bytes, total_bytes) 视频。
+        cancel_event：threading.Event，置位后在下一个数据块停止并清理 .part。
+        save_cover=True：封面是纯图片字节，跳过音频嗅探，改按图片魔数校验。
+        """
         self.last_error = None
         if not url:
             self.last_error = f'{desc}地址为空（未登录/无版权）'
             print(f"  ✗ {self.last_error}")
             return False
+        filepath = Path(filepath)
         tmp = Path(str(filepath) + '.part')
+        if expect_video:
+            desc = f'{desc} {filepath.stem}'
         try:
-            with self.session.get(url, timeout=60, stream=True) as resp:
+            with self.session.get(url, timeout=timeout, stream=True, headers=headers) as resp:
                 resp.raise_for_status()
                 ctype = (resp.headers.get('Content-Type') or '').lower()
                 # 网易对无版权/VIP 歌曲返回 text/html 错误页，直接拦下
-                if expect_audio and 'text/html' in ctype:
+                if save_cover and 'text/html' in ctype:
+                    self.last_error = f'{desc}接口返回网页而非图片'
+                    print(f"  ✗ {self.last_error}")
+                    return False
+                if expect_audio and not save_cover and 'text/html' in ctype:
                     self.last_error = '服务器返回网页而非音频（无版权或需要VIP）'
+                    print(f"  ✗ {desc} {self.last_error}")
+                    return False
+                if expect_video and ('text/html' in ctype or 'json' in ctype):
+                    self.last_error = '服务器返回网页/JSON 而非视频（MV 可能需要 VIP 或已失效）'
                     print(f"  ✗ {desc} {self.last_error}")
                     return False
                 total = int(resp.headers.get('Content-Length') or 0)
@@ -415,33 +665,271 @@ class NeteaseDownloader:
                 filepath.parent.mkdir(parents=True, exist_ok=True)
                 with open(tmp, 'wb') as f:
                     for piece in resp.iter_content(chunk):
+                        if cancel_event is not None and cancel_event.is_set():
+                            self.last_error = '已停止'
+                            raise InterruptedError('cancelled')
                         if not piece:
                             continue
                         f.write(piece)
                         done += len(piece)
-                        if progress_cb and total:
-                            progress_cb(done * 100 // total)
-            # 落盘后再校验真实格式
-            if expect_audio:
-                if not self.sniff_audio(tmp):
-                    what = self.sniff_non_audio(tmp) or '未知内容'
-                    self.last_error = f'下载到的是{what}，不是音频（无版权或需要VIP）'
+                        if progress_cb:
+                            if expect_video:
+                                progress_cb(done * 100 // total if total else None, done, total)
+                            elif total:
+                                progress_cb(done * 100 // total)
+                if expect_video and done == 0:
+                    self.last_error = '下载到的视频为空（MV 可能需要 VIP 或已失效）'
                     print(f"  ✗ {desc} {self.last_error}")
                     try:
                         tmp.unlink()
                     except Exception:
                         pass
                     return False
+            # 落盘后再校验真实格式
+            if save_cover:
+                if not self._sniff_image(tmp):
+                    self.last_error = f'{desc}返回的不是图片'
+                    print(f"  ✗ {self.last_error}")
+                    try:
+                        tmp.unlink()
+                    except Exception:
+                        pass
+                    return False
+            if expect_audio and not save_cover and not self.sniff_audio(tmp):
+                what = self.sniff_non_audio(tmp) or '未知内容'
+                self.last_error = f'下载到的是{what}，不是音频（无版权或需要VIP）'
+                print(f"  ✗ {desc} {self.last_error}")
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                return False
+            if expect_video and not self.sniff_video(tmp):
+                what = self.sniff_non_audio(tmp) or '非 MP4 内容'
+                self.last_error = f'下载到的是{what}，不是视频（MV 可能需要 VIP 或已失效）'
+                print(f"  ✗ {desc} {self.last_error}")
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                return False
+            if cancel_event is not None and cancel_event.is_set():
+                self.last_error = '已停止'
+                raise InterruptedError('cancelled')
             tmp.replace(filepath)
-            print(f"  ✓ {desc} 下载完成 ({filepath.stat().st_size/1024:.1f} KB): {filepath.name}")
+            if expect_video:
+                size_mb = filepath.stat().st_size / 1048576
+                print(f"  ✓ {desc} 下载完成 ({size_mb:.1f} MB): {filepath.name}")
+            else:
+                print(f"  ✓ {desc} 下载完成 ({filepath.stat().st_size/1024:.1f} KB): {filepath.name}")
             return True
         except Exception as e:
-            print(f"  ✗ {desc} 下载失败: {e}")
+            if not self.last_error:
+                self.last_error = '下载已取消' if isinstance(e, InterruptedError) else f'{desc}下载失败: {e}'
+            print(f"  ✗ {self.last_error}")
             try:
                 tmp.unlink()
             except Exception:
                 pass
             return False
+
+    def _save_cover(self, folder, base, cover_urls, st=None):
+        """下载封面（先找已有，再按给定地址逐个尝试），按魔数纠正扩展名。返回 Path 或 None。"""
+        for p in sorted(folder.glob(base + '.*')):
+            if p.suffix.lower() in IMAGE_EXTS and p.stat().st_size > 0:
+                if st:
+                    st('封面已存在')
+                return p
+        if st:
+            st('下载封面')
+        tmp_cover = folder / f"{base}.jpg"
+        for url, tag in cover_urls:
+            if not url:
+                continue
+            if self.download_file(url, tmp_cover, tag, timeout=30, headers=dict(_NETEASE_HEADERS),
+                                  save_cover=True):
+                fmt = self._sniff_image(tmp_cover)
+                want = fmt or '.jpg'
+                cover_path = tmp_cover
+                if want != tmp_cover.suffix:
+                    renamed = tmp_cover.with_suffix(want)
+                    if not renamed.exists():
+                        try:
+                            tmp_cover.rename(renamed)
+                            cover_path = renamed
+                        except Exception:
+                            pass
+                # 下载到的不是图片（例如接口返回错误网页）则丢弃重试下一个源
+                if self._sniff_image(cover_path):
+                    return cover_path
+                try:
+                    cover_path.unlink()
+                except Exception:
+                    pass
+        return None
+
+    def _download_mv_into(self, folder, base, mv_id, status_cb=None, overwrite=False,
+                          cover_urls=None):
+        """把一个 MV 下载到指定文件夹，文件基名 = base + mv_suffix（默认 _mv）。
+
+        MV 的画面/字幕和原曲对不上，所以默认给 MV 文件加 _mv 后缀，
+        与音乐/封面/歌词的同名三件套区分开；文件夹仍与歌曲共用。
+        """
+        def st(text):
+            if status_cb:
+                try:
+                    status_cb(text)
+                except Exception:
+                    pass
+        out = {'mv_path': None, 'mv_quality': '', 'mv_error': None,
+               'mv_exists': False, 'mv_id': None}
+        try:
+            detail = self.fetch_mv_detail(mv_id)
+        except Exception as e:
+            out['mv_error'] = str(e)
+            return out
+        out['mv_id'] = mv_id
+        out['mv_title'] = detail.get('title') or ''
+        out['mv_artist'] = detail.get('artist') or ''
+        out['mv'] = detail
+        mv_base = f"{base}{self.mv_suffix}"
+        target = folder / f"{mv_base}.mp4"
+        existing = None
+        for p in sorted(folder.glob(mv_base + '.*')):
+            if p.suffix.lower() in MV_EXTS and self.sniff_video(p):
+                existing = p
+                break
+        if existing is None and self.mv_suffix:
+            # 老版本（无后缀）下载的 MV：直接改名沿用，不重复下载
+            for p in sorted(folder.glob(base + '.*')):
+                if p.suffix.lower() in MV_EXTS and self.sniff_video(p):
+                    renamed = folder / f"{mv_base}{p.suffix.lower()}"
+                    try:
+                        if not renamed.exists():
+                            p.rename(renamed)
+                            p = renamed
+                    except Exception:
+                        pass
+                    existing = p
+                    break
+        if existing and not overwrite:
+            out['mv_path'] = existing
+            out['mv_exists'] = True
+            q, _ = self.resolve_mv_url(detail.get('brs'), self.mv_quality or 'best')
+            out['mv_quality'] = q or ''
+            st('MV 已存在')
+        else:
+            level, url = self.resolve_mv_url(detail.get('brs'), self.mv_quality or 'best')
+            if not url:
+                out['mv_error'] = '该 MV 暂无可用清晰度'
+                return out
+            out['mv_quality'] = level
+            st('下载 MV…')
+            last_pct = [-1]
+
+            def pcb(pct, done, total):
+                if pct is None:
+                    return
+                pct = max(0, min(99, int(pct)))
+                if pct != last_pct[0]:
+                    last_pct[0] = pct
+                    st(f'下载 MV {pct}%')
+
+            ok = self.download_file(
+                url, target, f'MV {level}P', progress_cb=pcb,
+                expect_video=True, timeout=120, cancel_event=self.cancel_event)
+            if ok:
+                out['mv_path'] = target
+            else:
+                out['mv_error'] = self.last_error or 'MV 下载失败'
+                # MV 单独下载时失败不留空文件夹
+                return out
+        # 封面与视频同文件夹、同基名；带后缀时存成 base_mv.*，
+        # 不会覆盖歌曲自己的专辑封面，且优先用 MV 自带封面
+        urls = list(cover_urls or [])
+        mv_cover = detail.get('cover') or ''
+        if self.mv_suffix:
+            if mv_cover:
+                urls = [(mv_cover, 'MV封面')] + [
+                    u for u in urls if u and u[0] and u[0] != mv_cover]
+        elif mv_cover:
+            urls.append((mv_cover, 'MV封面'))
+        if urls:
+            self._save_cover(folder, mv_base, urls, st=st)
+        return out
+
+    def process_mv(self, mv_id, status_cb=None, overwrite=False, companion_song_id=None,
+                   fallback_cover=''):
+        """只下载 MV（+封面）。companion_song_id：从歌曲加入的 MV，沿用歌曲的
+        文件夹与统一基名（歌名 - 歌手 [歌曲ID]），方便和音乐/歌词放在一起。"""
+        def st(text):
+            if status_cb:
+                try:
+                    status_cb(text)
+                except Exception:
+                    pass
+        result = {'song_id': mv_id, 'mv_id': mv_id, 'success': False, 'folder': None,
+                  'error': None, 'title': '', 'artist': '', 'quality': ''}
+
+        st('获取 MV 信息')
+        try:
+            detail = self.fetch_mv_detail(mv_id)
+        except Exception as e:
+            result['error'] = str(e)
+            return result
+        title = detail.get('title') or '未知'
+        artist = detail.get('artist') or '未知'
+        info = dict(detail)
+        folder_tag = companion_song_id or mv_id
+        base_title, base_artist = title, artist
+        if companion_song_id:
+            try:
+                d = self._netease_get_json(
+                    self.SONG_DETAIL_V3_API,
+                    params={'c': json.dumps([{'id': int(companion_song_id)}])}, timeout=15)
+                for s in d.get('songs') or []:
+                    if str(s.get('id')) == str(companion_song_id):
+                        base_title = s.get('name') or title
+                        base_artist = ', '.join(a.get('name', '') for a in (s.get('ar') or [])) or artist
+                        break
+            except Exception:
+                pass
+        result['title'], result['artist'] = base_title, base_artist
+        base = f"{self.sanitize_filename(base_title)} - {self.sanitize_filename(base_artist)}"
+        folder = self.output_dir / self.sanitize_filename(f"{base} [{folder_tag}]")
+        # 只下载 MV 且失败时不留下空文件夹：先检查已有文件，否则立刻删除本次新建的空目录
+        folder_existed = folder.exists() and any(folder.iterdir())
+        folder.mkdir(parents=True, exist_ok=True)
+
+        urls = [(detail.get('cover') or '', 'MV封面')]
+        if fallback_cover:
+            urls.append((fallback_cover, 'MV封面(备用)'))
+        mv = self._download_mv_into(
+            folder, base, mv_id, status_cb=status_cb, overwrite=overwrite,
+            cover_urls=urls)
+        if mv.get('mv_error'):
+            result['error'] = mv['mv_error']
+            if not any(folder.iterdir()):
+                try:
+                    folder.rmdir()
+                except Exception:
+                    pass
+            result['folder'] = str(folder) if folder.exists() and (folder_existed or any(folder.iterdir())) else None
+            return result
+        result['mv_id'] = mv.get('mv_id') or mv_id
+        result['quality'] = mv.get('mv_quality') or ''
+        result['mv_path'] = str(mv.get('mv_path') or '')
+        result['success'] = True
+        result['folder'] = str(folder)
+        try:
+            # 带后缀时 info 也用 base_mv.info.json，不覆盖歌曲自己的 info.json
+            with open(folder / f"{base}{self.mv_suffix}.info.json",
+                      'w', encoding='utf-8') as f:
+                json.dump(info, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        st('MV 已存在' if mv.get('mv_exists') else '完成')
+        return result
 
     # ---------------- 元数据写入 ----------------
     def _write_metadata(self, audio_path, info, cover_bytes, cover_mime, lyric_text):
@@ -529,7 +1017,9 @@ class NeteaseDownloader:
                     pass
 
         result = {'song_id': song_id, 'success': False, 'folder': None,
-                  'error': None, 'title': '', 'artist': '', 'quality': ''}
+                  'error': None, 'title': '', 'artist': '', 'quality': '',
+                  'mv': False, 'mv_path': None, 'mv_quality': '', 'mv_id': None,
+                  'mv_error': None, 'mv_requested': bool(self.download_mv)}
 
         st('获取信息')
         info = self.fetch_song_info(song_id)
@@ -616,7 +1106,7 @@ class NeteaseDownloader:
                 if not url:
                     continue
                 tmp_cover = folder / f"{base}.jpg"
-                if self.download_file(url, tmp_cover, tag):
+                if self.download_file(url, tmp_cover, tag, save_cover=True):
                     # 图片魔数定真实扩展名（接口可能返回 PNG 却标 image/jpg）
                     fmt = self._sniff_image(tmp_cover)
                     want = fmt or '.jpg'
@@ -673,6 +1163,27 @@ class NeteaseDownloader:
             if not ok:
                 print(f"  ⚠ 元数据写入跳过: {err}")
 
+        # 同时下载 MV（可选）：只认歌曲官方关联的 MV；没有关联不影响音乐下载
+        if self.download_mv:
+            st('查询关联 MV')
+            mv_id = self.find_song_mv_id(song_id, info)
+            result['mv_id'] = mv_id
+            if not mv_id:
+                result['mv_error'] = '这首歌没有关联官方 MV'
+                st('无关联 MV')
+            else:
+                info['mv_id'] = mv_id
+                mv = self._download_mv_into(
+                    folder, base, mv_id, status_cb=status_cb, overwrite=overwrite,
+                    cover_urls=[(info.get('cover') or '', '封面'),
+                                 (info.get('cover_fallback') or '', '封面(备用)')])
+                if mv.get('mv_error'):
+                    result['mv_error'] = mv['mv_error']
+                else:
+                    result['mv'] = True
+                    result['mv_path'] = str(mv.get('mv_path') or '')
+                    result['mv_quality'] = mv.get('mv_quality') or ''
+
         # 原始信息备份
         try:
             with open(folder / f"{base}.info.json", 'w', encoding='utf-8') as f:
@@ -691,28 +1202,58 @@ class NeteaseDownloader:
 
     # ---------------- 批量 ----------------
     def download_batch(self, inputs):
-        song_ids = []
+        """批量下载：输入可以是歌曲ID/歌曲链接，也可以是 MV 链接（music.163.com/mv?id=…）。"""
+        tasks = []
+        seen = set()
         for inp in inputs:
-            sid = self.extract_song_id(inp)
+            raw = (inp or '').strip()
+            if not raw:
+                continue
+            mv_id = self.extract_mv_id(raw)
+            if mv_id and self.is_mv_link(raw):
+                key = ('mv', mv_id)
+                if key not in seen:
+                    seen.add(key)
+                    tasks.append(key)
+                continue
+            sid = self.extract_song_id(raw)
             if sid:
-                song_ids.append(sid)
+                key = ('song', sid)
+                if key not in seen:
+                    seen.add(key)
+                    tasks.append(key)
             else:
                 print(f"⚠ 无法解析: {inp}")
-        song_ids = list(dict.fromkeys(song_ids))
-        if not song_ids:
-            print("没有有效的歌曲ID")
+        if not tasks:
+            print("没有有效的歌曲ID或MV链接")
             return []
 
-        print(f"\n准备下载 {len(song_ids)} 首歌曲...")
+        n_song = sum(1 for k in tasks if k[0] == 'song')
+        n_mv = len(tasks) - n_song
+        print(f"\n准备下载 {n_song} 首歌曲" + (f"、{n_mv} 个 MV" if n_mv else "") + "...")
         print("=" * 50)
         results = []
         with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
-            futs = {ex.submit(self.process_song, sid): sid for sid in song_ids}
+            futs = {}
+            for kind, ident in tasks:
+                if kind == 'song':
+                    futs[ex.submit(self.process_song, ident)] = (kind, ident)
+                else:
+                    futs[ex.submit(self.process_mv, ident)] = (kind, ident)
             for fut in as_completed(futs):
+                kind, ident = futs[fut]
                 r = fut.result()
                 results.append(r)
                 if r['success']:
-                    print(f"  ✅ 完成: {r['title']} - {r['artist']} [{r['quality']}]")
+                    label = 'MV' if kind == 'mv' else '歌曲'
+                    level = f" {r['quality']}P" if kind == 'mv' and r.get('quality') else ''
+                    extra = ''
+                    if kind == 'song' and r.get('mv_requested'):
+                        if r.get('mv'):
+                            extra = f" + MV{r['mv_quality']}P"
+                        elif r.get('mv_error'):
+                            extra = f"（MV未下载：{r['mv_error']}）"
+                    print(f"  ✅ {label}完成: {r['title']} - {r['artist']} [{r['quality']}{level}]{extra}")
                 else:
                     extra = '（封面/歌词已保存）' if r.get('folder') else ''
                     print(f"  ❌ 失败: {r['song_id']} - {r['error']}{extra}")
@@ -725,10 +1266,24 @@ class NeteaseDownloader:
 
     # ---------------- 清理坏文件 ----------------
     def cleanup_broken(self):
-        """扫描输出目录，删掉下成 HTML/错误页的假音频文件"""
+        """扫描输出目录，删掉下成 HTML/错误页的假音频文件，以及不是有效 MP4 的 MV 文件"""
         removed, kept = [], 0
         for p in sorted(self.output_dir.rglob('*')):
-            if not p.is_file() or p.suffix.lower() not in AUDIO_EXTS:
+            if not p.is_file():
+                continue
+            suffix = p.suffix.lower()
+            if suffix in MV_EXTS:
+                if self.sniff_video(p):
+                    kept += 1
+                    continue
+                what = self.sniff_non_audio(p) or '非 MP4 内容'
+                try:
+                    p.unlink()
+                    removed.append((str(p), what))
+                except Exception as e:
+                    print(f"  ✗ 删除失败 {p}: {e}")
+                continue
+            if suffix not in AUDIO_EXTS:
                 continue
             if self.sniff_audio(p):
                 kept += 1
@@ -755,8 +1310,8 @@ def main():
   python netease_downloader.py -f songs.txt -o ./music -j 5
   python netease_downloader.py --quality 320k 517567145
 """)
-    parser.add_argument('inputs', nargs='*', help='歌曲ID或网易云链接')
-    parser.add_argument('-f', '--file', help='从文件读取（每行一个）')
+    parser.add_argument('inputs', nargs='*', help='歌曲ID/歌曲链接，或 MV 链接（music.163.com/mv?id=…）')
+    parser.add_argument('-f', '--file', help='从文件读取（每行一个，可混合歌曲与 MV 链接）')
     parser.add_argument('-o', '--output', default='downloads', help='输出目录')
     parser.add_argument('-j', '--jobs', type=int, default=3, help='并发数（默认3）')
     parser.add_argument('-q', '--quality', default='128k',
@@ -764,8 +1319,16 @@ def main():
     parser.add_argument('--no-metadata', action='store_true', help='不写入音频元数据')
     parser.add_argument('--no-sub-lyric', action='store_true',
                         help='不输出翻译歌词，只保留原文（原文同样不带括号翻译）')
+    parser.add_argument('--with-mv', action='store_true',
+                        help='下载歌曲时同时下载关联的官方 MV（MP4），与音乐同文件夹，'
+                             '文件名默认带 _mv 后缀')
+    parser.add_argument('--mv-quality', default='best',
+                        choices=list(MV_QUALITY_CHOICES),
+                        help='MV 清晰度偏好（默认 best 最高可用；不存在时自动降级）')
+    parser.add_argument('--no-mv-suffix', action='store_true',
+                        help='MV 文件名不加 _mv 后缀（默认加，避免和歌曲/歌词混淆）')
     parser.add_argument('--cleanup', action='store_true',
-                        help='清理下载目录中下成网页的坏音频文件')
+                        help='清理下载目录中下成网页的坏音频/视频文件')
     args = parser.parse_args()
 
     dl = NeteaseDownloader(
@@ -774,6 +1337,9 @@ def main():
         quality=args.quality,
         write_metadata=not args.no_metadata,
         include_sub_lyric=not args.no_sub_lyric,
+        download_mv=args.with_mv,
+        mv_quality=args.mv_quality,
+        mv_suffix='' if args.no_mv_suffix else '_mv',
     )
 
     if args.cleanup:
