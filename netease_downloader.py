@@ -587,18 +587,24 @@ class NeteaseDownloader:
         return resp.json()
 
     @classmethod
-    def search_mv(cls, keyword, limit=30):
-        """搜索 MV，返回列表：id/title/artist/cover/duration(ms)/play_count/desc/publish_time"""
+    def search_mv(cls, keyword, limit=30, offset=0, return_total=False):
+        """搜索 MV，返回列表：id/title/artist/cover/duration(ms)/play_count/desc/publish_time
+
+        offset 分页：第 page 页传 offset=(page-1)*limit，每页 limit 条。
+        return_total=True 时返回 (列表, mvCount 总数)，便于翻页栏显示总页数。
+        """
         keyword = (keyword or '').strip()
         if not keyword:
-            return []
+            return ([], 0) if return_total else []
         data = cls._netease_get_json(
             cls.MV_SEARCH_API,
-            params={'s': keyword, 'type': 1004, 'limit': limit, 'offset': 0},
+            params={'s': keyword, 'type': 1004, 'limit': limit, 'offset': int(offset or 0)},
             timeout=20)
         if data.get('code') != 200:
             raise RuntimeError(data.get('message') or f"接口返回 code={data.get('code')}")
-        mvs = ((data.get('result') or {}).get('mvs') or [])
+        res = data.get('result') or {}
+        mvs = res.get('mvs') or []
+        total = res.get('mvCount') or 0
         out = []
         for m in mvs:
             artists = m.get('artists') or []
@@ -614,7 +620,7 @@ class NeteaseDownloader:
                 'desc': m.get('desc') or m.get('briefDesc') or '',
                 'publish_time': m.get('publishTime') or '',
             })
-        return out
+        return (out, total) if return_total else out
 
     @classmethod
     def fetch_mv_detail(cls, mv_id):

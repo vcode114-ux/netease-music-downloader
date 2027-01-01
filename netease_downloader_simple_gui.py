@@ -414,6 +414,11 @@ class SimpleDownloaderGUI:
         self.is_downloading = False
         self.stop_event = threading.Event()
         self.search_results = []
+        self.search_page = 1            # 当前结果页码（从 1 开始）
+        self.search_total = None        # 结果总条数（Meting 源拿不到时为 None）
+        self.search_has_more = False    # 是否还有下一页
+        self.search_kw = ''             # 最近一次搜索的关键词（翻页沿用）
+        self._searching = False         # 搜索/翻页请求进行中（防重入）
         self.rows = {}          # uid -> {"id","title","artist","status","progress"}
         self.next_uid = 0
         self.worker = None
@@ -505,6 +510,21 @@ class SimpleDownloaderGUI:
                                      command=self.add_mv_only_from_search)
         self.result_menu.add_command(label="复制歌曲链接", command=self.copy_song_link)
         self.result_tree.bind('<Button-3>', self.show_result_menu)
+
+        # --- 搜索翻页栏 ---
+        pbar = ttk.Frame(self.tab_search)
+        pbar.pack(fill=tk.X, pady=(4, 0))
+        self.page_prev_btn = ttk.Button(
+            pbar, text="⏮ 上一页", state=tk.DISABLED, command=self.search_prev_page)
+        self.page_prev_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.page_next_btn = ttk.Button(
+            pbar, text="下一页 ⏭", state=tk.DISABLED, command=self.search_next_page)
+        self.page_next_btn.pack(side=tk.LEFT, padx=(0, 10))
+        self.page_label_var = tk.StringVar(value="第 1 页")
+        ttk.Label(pbar, textvariable=self.page_label_var).pack(side=tk.LEFT, padx=(0, 12))
+        self.page_info_var = tk.StringVar(value="每页 30 条")
+        ttk.Label(pbar, textvariable=self.page_info_var, style='Muted.TLabel').pack(
+            side=tk.LEFT)
 
         sbtns = ttk.Frame(self.tab_search)
         sbtns.pack(fill=tk.X, pady=6)
@@ -1023,13 +1043,64 @@ class SimpleDownloaderGUI:
         kw = self.search_entry.get().strip()
         if not kw:
             return
+        if self._searching:
+            return
         kind = self.search_kind_var.get() or 'song'
+        self.search_kw = kw
+        self.search_page = 1
+        self.search_total = None
+        self.search_has_more = False
+        self._searching = True
         self.result_tree.delete(*self.result_tree.get_children())
         self.search_results.clear()
+        self._update_page_bar()
         self.status_var.set(f"正在搜索{' MV' if kind == 'mv' else ''}：{kw} …")
-        threading.Thread(target=self._search_worker, args=(kw, kind), daemon=True).start()
+        threading.Thread(target=self._search_worker, args=(kw, kind, 1), daemon=True).start()
+
+    def search_prev_page(self):
+        self._goto_page(self.search_page - 1)
+
+    def search_next_page(self):
+        self._goto_page(self.search_page + 1)
+
+    def _goto_page(self, page):
+        """翻页：沿用上次关键词与类型加载指定页（结果到达前不清空旧列表）"""
+        if self._searching or page < 1 or not self.search_kw:
+            return
+        if page > 1 and not self.search_has_more:
+            return
+        kind = self.search_kind_var.get() or 'song'
+        self._searching = True
+        self._update_page_bar()
+        self.status_var.set(f"正在加载第 {page} 页 …")
+        threading.Thread(
+            target=self._search_worker, args=(self.search_kw, kind, page),
+            daemon=True).start()
+
+    def _update_page_bar(self):
+        """按当前翻页状态刷新按钮可用性与页码文案"""
+        try:
+            self.page_prev_btn.configure(
+                state=tk.NORMAL if (not self._searching and self.search_page > 1)
+                else tk.DISABLED)
+            self.page_next_btn.configure(
+                state=tk.NORMAL if (not self._searching and self.search_has_more)
+                else tk.DISABLED)
+            self.page_label_var.set(f"第 {self.search_page} 页")
+            if self.search_total:
+                pages = (self.search_total + 29) // 30
+                self.page_info_var.set(
+                    f"共 {self.search_total} 条 / {pages} 页 · 每页 30 条")
+            else:
+                self.page_info_var.set("每页 30 条")
+        except Exception:
+            pass
 
     def _on_search_kind(self):
+        self.search_page = 1
+        self.search_total = None
+        self.search_has_more = False
+        self._update_page_bar()
         self.result_tree.delete(*self.result_tree.get_children())
         self.search_results.clear()
         if self.search_kind_var.get() == 'mv':
@@ -1039,10 +1110,12 @@ class SimpleDownloaderGUI:
             self.result_tree.heading('album', text='专辑')
             self.status_var.set("歌曲搜索：输入歌名或歌手，搜索结果双击即可加入下载列表")
 
-    def _search_worker(self, kw, kind='song'):
+    def _search_worker(self, kw, kind='song', page=1):
+        offset = (page - 1) * 30
         if kind == 'mv':
             try:
-                mvs = NeteaseDownloader.search_mv(kw, limit=30)
+                mvs, mv_total = NeteaseDownloader.search_mv(
+                    kw, limit=30, offset=offset, return_total=True)
                 results = [{
                     'id': m['id'],
                     'title': m['title'],
@@ -1052,8 +1125,13 @@ class SimpleDownloaderGUI:
                     'cover': m.get('cover') or '',
                     'kind': 'mv',
                 } for m in mvs]
+                # 越界护栏：偏移超出总数时接口可能绕回，明确当作没有更多
+                if mv_total and offset >= mv_total:
+                    results = []
                 if results:
-                    self.events.put(('search_ok', kind, results))
+                    self.events.put(('search_ok', kind, results, page, mv_total or None))
+                elif page > 1:
+                    self.events.put(('search_page_empty', page))
                 else:
                     self.events.put(('search_err', '没有找到相关 MV，换个关键词试试（例如歌手名 + 歌名）'))
             except Exception as e:
@@ -1061,10 +1139,10 @@ class SimpleDownloaderGUI:
             return
 
         # 主源：祈杰 Meting-API；被限流/无结果时回退网易云搜索（元数据更全）
-        results, err = [], None
+        results, err, total = [], None, None
         try:
-            url = ("https://api.qijieya.cn/meting/?type=search&limit=30&id="
-                   + urllib.parse.quote(kw))
+            url = ("https://api.qijieya.cn/meting/?type=search&limit=30&offset="
+                   + str(offset) + "&id=" + urllib.parse.quote(kw))
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             })
@@ -1087,7 +1165,7 @@ class SimpleDownloaderGUI:
         if not results:
             try:
                 url = ("https://music.163.com/api/cloudsearch/pc?s="
-                       + urllib.parse.quote(kw) + "&type=1&limit=30&offset=0")
+                       + urllib.parse.quote(kw) + f"&type=1&limit=30&offset={offset}")
                 req = urllib.request.Request(url, headers={
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                     'Referer': 'https://music.163.com/',
@@ -1095,6 +1173,7 @@ class SimpleDownloaderGUI:
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode('utf-8'))
                 songs = ((data.get('result') or {}).get('songs') or [])
+                total = (data.get('result') or {}).get('songCount')
                 for s in songs:
                     dt = s.get('dt') or 0
                     results.append({
@@ -1106,11 +1185,17 @@ class SimpleDownloaderGUI:
                         'duration': f"{dt//60000}:{(dt % 60000)//1000:02d}",
                         'kind': 'song',
                     })
+                # 越界护栏：cloudsearch 对越界 offset 会绕回返回第一页数据，
+                # 偏移已达总数就明确当作空页（没有更多）
+                if total and offset >= total:
+                    results = []
             except Exception as e:
                 err = f'{err or ""}；网易云: {e}'.strip('；')
 
         if results:
-            self.events.put(('search_ok', kind, results))
+            self.events.put(('search_ok', kind, results, page, total))
+        elif page > 1:
+            self.events.put(('search_page_empty', page))
         else:
             self.events.put(('search_err', err or '搜索无结果'))
 
@@ -1671,18 +1756,48 @@ class SimpleDownloaderGUI:
                 kind = ev[0]
 
                 if kind == 'search_ok':
-                    _, res_kind, results = ev
+                    _, res_kind, results, page, total = ev
                     self.search_results = results
+                    self.search_page = page
+                    if total is not None:
+                        self.search_total = total
+                    offset = (page - 1) * 30
+                    if self.search_total is not None:
+                        # 本页不满一页 → 已是最后一页（MV 接口的 mvCount 虚高时
+                        # 靠这个条件防止翻进空页）；满页时用总数精确判断
+                        self.search_has_more = (
+                            len(results) >= 30
+                            and offset + len(results) < self.search_total)
+                    else:
+                        self.search_has_more = len(results) >= 30
+                    self._searching = False
                     self.result_tree.delete(*self.result_tree.get_children())
                     self.result_tree.heading('album', text='播放热度' if res_kind == 'mv' else '专辑')
                     for s in results:
                         self.result_tree.insert(
                             '', tk.END,
                             values=(s['title'], s['artist'], s['album'], s['duration']))
+                    self._update_page_bar()
+                    if results:
+                        desc = f"第 {page} 页"
+                        if self.search_total:
+                            desc += f" / {(self.search_total + 29) // 30} 页，共 {self.search_total} 条"
+                        self.status_var.set(
+                            f"搜索完成：{desc}，本页 {len(results)} 条"
+                            f"{' MV' if res_kind == 'mv' else '歌曲'}结果（双击添加）")
+                    else:
+                        self.status_var.set("搜索完成，没有找到结果")
+                elif kind == 'search_page_empty':
+                    # 翻页请求超出结果范围：保留旧列表，只更新状态与按钮
+                    self._searching = False
+                    self.search_has_more = False
+                    self._update_page_bar()
+                    total_desc = f"（共 {self.search_total} 条）" if self.search_total else ""
                     self.status_var.set(
-                        f"搜索完成，共 {len(results)} 条{' MV' if res_kind == 'mv' else '歌曲'}结果（双击添加）"
-                        if results else "搜索完成，没有找到结果")
+                        f"第 {ev[1]} 页没有更多结果了{total_desc}，可点「上一页」返回")
                 elif kind == 'search_err':
+                    self._searching = False
+                    self._update_page_bar()
                     self.status_var.set(f"搜索失败：{ev[1]}")
                     messagebox.showerror("搜索失败", ev[1])
                 elif kind == 'info':
