@@ -12,7 +12,7 @@
 
 | 文件 | 说明 |
 |------|------|
-| `NeteaseMusicDownloader-v1.0.7-win64.exe` | **Windows 免安装单文件版**（仅含 SimpleGUI，双击即用，无需装 Python） |
+| `NeteaseMusicDownloader-v1.0.8-win64.exe` | **Windows 免安装单文件版**（仅含 SimpleGUI，双击即用，无需装 Python） |
 | `GUIDE-v1.0.5.md` | 就是本文档（仓库内为 `TUTORIAL.md`），随发行版附带 |
 
 系统要求：Windows 10 / 11（64 位）。需要能访问 `api.qijieya.cn`（主数据源）。
@@ -21,7 +21,7 @@
 
 ## 二、第一次打开
 
-1. 双击 `NeteaseMusicDownloader-v1.0.7-win64.exe`。
+1. 双击 `NeteaseMusicDownloader-v1.0.8-win64.exe`。
 2. 如果 Windows 弹出蓝色提示「**Windows 已保护你的电脑**」：
    - 点「**更多信息**」→「**仍要运行**」。
    - 原因：个人开发者未购买代码签名证书，属于正常提示，不是病毒。

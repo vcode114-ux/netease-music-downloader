@@ -1424,8 +1424,22 @@ class SimpleDownloaderGUI:
         except OSError:
             return None
 
+    @staticmethod
+    def _preview_audio_ok(data):
+        """试听数据必须是真音频（ID3/MP3同步字/fLaC/OggS），拦截警告页/HTML"""
+        if not data or len(data) < 10000:
+            return False
+        head = data[:4]
+        return (head[:3] == b'ID3'
+                or head[:2] in (b'\xff\xfb', b'\xff\xf3', b'\xff\xf2', b'\xff\xfa')
+                or head == b'fLaC' or head == b'OggS')
+
     def _fetch_preview(self, song_id):
-        """在线取回试听音频（128k，缓存后复用）"""
+        """在线取回试听音频（128k，缓存后复用）。
+
+        主源祈杰 type=url 失败（服务端故障/VIP 受限）时依次换：
+        网易云原生 player/url（免费歌）→ 网易云外链 outer/url（免费歌）。
+        """
         dst = self._cache_path(f'S{song_id}_128.mp3')
         if os.path.isfile(dst) and os.path.getsize(dst) > 10000:
             with open(dst, 'rb') as f:
@@ -1437,20 +1451,38 @@ class SimpleDownloaderGUI:
                 os.remove(dst)
             except OSError:
                 pass
-        url = f"https://api.qijieya.cn/meting/?type=url&id={song_id}&br=128"
-        req = urllib.request.Request(url, headers={
-            'User-Agent': UA, 'Referer': 'https://music.163.com/'})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
-        head = data[:64].lstrip().lower()
-        if (not data or head.startswith(b'<!doctype')
-                or head.startswith(b'<html') or head.startswith(b'{')):
-            raise RuntimeError('接口返回的不是音频（可能被限流），稍后再试')
-        tmp = dst + '.part'
-        with open(tmp, 'wb') as f:
-            f.write(data)
-        os.replace(tmp, dst)
-        return dst
+        candidates = [f"https://api.qijieya.cn/meting/?type=url&id={song_id}&br=128"]
+        try:
+            ids = urllib.parse.quote(json.dumps([int(song_id)]))
+            u = ("https://music.163.com/api/song/enhance/player/url?ids="
+                 + ids + "&br=128000")
+            req = urllib.request.Request(u, headers={
+                'User-Agent': UA, 'Referer': 'https://music.163.com/'})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                d = json.loads(resp.read().decode('utf-8'))
+            it = ((d.get('data') or [None])[0]) or {}
+            if it.get('url'):
+                candidates.append(it['url'])
+        except Exception:
+            pass
+        candidates.append(
+            f"https://music.163.com/song/media/outer/url?id={song_id}.mp3")
+        for url in candidates:
+            try:
+                req = urllib.request.Request(url, headers={
+                    'User-Agent': UA, 'Referer': 'https://music.163.com/'})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = resp.read()
+            except Exception:
+                continue
+            if not self._preview_audio_ok(data):
+                continue
+            tmp = dst + '.part'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, dst)
+            return dst
+        raise RuntimeError('暂无可用音源（该歌曲可能无版权或需要VIP），稍后再试')
 
     def toggle_pause(self):
         if self.player.state in ('playing', 'paused'):
@@ -1620,7 +1652,7 @@ class SimpleDownloaderGUI:
             r = __import__('requests').get(
                 "https://api.qijieya.cn/meting/",
                 params={'type': 'song', 'id': song_id}, timeout=15)
-            d = r.json()
+            d = NeteaseDownloader.parse_api_json(r.text)
             item = d[0] if isinstance(d, list) and d else {}
             self.events.put(('info', song_id, kind,
                              item.get('name') or '未知',
@@ -1888,6 +1920,7 @@ class SimpleDownloaderGUI:
                         self.result_tree.insert(
                             '', tk.END,
                             values=(s['title'], s['artist'], s['album'], s['duration']))
+                    self.result_tree.yview_moveto(0.0)  # 翻页后回到列表顶部
                     self._update_page_bar()
                     if results:
                         desc = f"第 {page} 页"

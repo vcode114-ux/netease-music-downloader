@@ -246,6 +246,9 @@ class NeteaseDownloader:
     MV_DETAIL_API = "https://music.163.com/api/mv/detail"
     MV_SEARCH_API = "https://music.163.com/api/cloudsearch/pc"
     SONG_DETAIL_V3_API = "https://music.163.com/api/v3/song/detail"
+    # 备用音源：网易云原生播放接口（免费歌直取）与外链（免费歌可用）
+    PLAYER_URL_API = "https://music.163.com/api/song/enhance/player/url"
+    OUTER_URL_TPL = "https://music.163.com/song/media/outer/url?id={id}.mp3"
 
     def __init__(self, output_dir="downloads", max_workers=3,
                  quality="128k", write_metadata=True, include_sub_lyric=True,
@@ -494,6 +497,27 @@ class NeteaseDownloader:
             pass
         return out
 
+    @staticmethod
+    def parse_api_json(text):
+        """解析可能被 PHP Deprecated 警告污染的 JSON。
+
+        祈杰 Meting-API 服务端升级 PHP 后，部分接口会在 JSON 正文前打印
+        `<br /><b>Deprecated</b>...` 警告，直接 resp.json()/json.loads 会失败
+        （下载列表里表现为「获取歌曲信息失败」）。这里从第一个 [ 或 { 起
+        用 raw_decode 解析，容忍尾部多余内容。
+        """
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text).decode('utf-8', 'replace')
+        text = text or ''
+        try:
+            return json.loads(text)
+        except Exception:
+            pass
+        positions = [i for i in (text.find('['), text.find('{')) if i >= 0]
+        if not positions:
+            raise ValueError('响应中没有 JSON')
+        return json.JSONDecoder().raw_decode(text[min(positions):])[0]
+
     def fetch_song_info(self, song_id):
         """祈杰 Meting-API 取歌曲信息，歌词/专辑/备用封面取自网易云原生接口。
 
@@ -508,7 +532,7 @@ class NeteaseDownloader:
                                     params={'type': 'song', 'id': song_id},
                                     timeout=30)
             resp.raise_for_status()
-            data = resp.json()
+            data = self.parse_api_json(resp.text)
             item = data[0] if isinstance(data, list) and data else None
             if not item or not item.get('name'):
                 return None
@@ -546,7 +570,13 @@ class NeteaseDownloader:
                                      params={'type': 'lrc', 'id': song_id},
                                      timeout=20)
                 if r.ok:
-                    info['lyric'] = r.text or ''
+                    txt = r.text or ''
+                    # 服务端可能在 LRC 前打印 PHP 警告，只取第一个时间标签起的内容
+                    if txt.lstrip().startswith('<'):
+                        i = txt.find('[')
+                        if i > 0:
+                            txt = txt[i:]
+                    info['lyric'] = txt
             except Exception:
                 pass
 
@@ -577,6 +607,29 @@ class NeteaseDownloader:
         br = QUALITY_MAP.get(self.quality, '320')
         url = f"{self.API_BASE}?type=url&id={song_id}&br={br}"
         return url, self.quality, None
+
+    def audio_fallbacks(self, song_id):
+        """主音源（祈杰 type=url）失败后的备用音源列表 [(url, 标签)]。
+
+        备用1：网易云原生 player/url（免费歌可直取；VIP/无版权返回 null 跳过）；
+        备用2：网易云外链 outer/url（免费歌可用，受限歌曲404）。
+        """
+        out = []
+        try:
+            ids = json.dumps([int(song_id)])
+            br = QUALITY_MAP.get(self.quality, '320')
+            native_br = {'2000': 999000, '320': 320000,
+                         '192': 192000, '128': 128000}.get(br, 128000)
+            data = self._netease_get_json(
+                self.PLAYER_URL_API,
+                params={'ids': ids, 'br': native_br}, timeout=15) or {}
+            it = (data.get('data') or [None])[0] or {}
+            if it.get('url'):
+                out.append((it['url'], '音乐(备用源)'))
+        except Exception:
+            pass
+        out.append((self.OUTER_URL_TPL.format(id=song_id), '音乐(外链)'))
+        return out
 
     # ---------------- MV（网易云官方接口） ----------------
     @classmethod
@@ -1138,6 +1191,15 @@ class NeteaseDownloader:
             ok = self.download_file(
                 audio_url, target, '音乐', expect_audio=True,
                 progress_cb=lambda p: st(f'下载音乐 {p}%'))
+            if not ok and self.last_error != '已停止':
+                # 主源失败 → 备用音源（原生 player/url、外链），免费歌仍可下到
+                for fb_url, fb_tag in self.audio_fallbacks(song_id):
+                    st('主源失败，尝试备用音源')
+                    if self.download_file(
+                            fb_url, target, fb_tag, expect_audio=True,
+                            progress_cb=lambda p: st(f'下载音乐 {p}%')):
+                        ok = True
+                        break
             if ok:
                 # 嗅探真实格式，扩展名不对就改名（如 br=2000 下到 flac）
                 fmt = self.sniff_audio(target)
