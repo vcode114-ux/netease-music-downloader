@@ -290,6 +290,7 @@ class PreviewPlayer:
         self.dev = None
         self.state = 'idle'          # idle | playing | paused
         self.label = ''
+        self.path = ''               # 当前播放文件（跳转时重建解码器用）
         self.frames = 0              # 已播放帧
         self.total_frames = 0
         self.ended = False
@@ -321,6 +322,7 @@ class PreviewPlayer:
         self.ended = False
         self._paused = False
         self.label = label
+        self.path = path
         self.state = 'playing'
         self._pos_base = 0.0
         self._anchor = time.time()
@@ -334,6 +336,7 @@ class PreviewPlayer:
                 pass
         self.state = 'idle'
         self.label = ''
+        self.path = ''
         self.frames = 0
         self.total_frames = 0
         self.ended = False
@@ -378,9 +381,46 @@ class PreviewPlayer:
     def total(self):
         return self.total_frames / float(self.SAMPLE_RATE) if self.total_frames else 0.0
 
-    def _make_gen(self, path):
+    def seek(self, pos):
+        """跳到指定秒数（拖动进度条松手时调用）；成功返回 True"""
+        if self.state == 'idle' or not self.path or self.dev is None:
+            return False
+        try:
+            pos = float(pos)
+        except (TypeError, ValueError):
+            return False
+        total = self.total()
+        pos = max(0.0, pos)
+        if total and pos >= total - 0.05:
+            pos = max(0.0, total - 0.05)   # 别跳到文件末尾之外
+        start = int(pos * self.SAMPLE_RATE)
+        try:
+            gen = self._make_gen(self.path, start)
+        except Exception:
+            return False                   # 越界/坏文件：保持原进度
+        try:
+            self.dev.stop()
+        except Exception:
+            pass
+        self.frames = start
+        self._pos_base = pos
+        self.ended = False
+        if self.state == 'paused':
+            self._paused = True
+            self._anchor = None
+        else:
+            self._paused = False
+            self._anchor = time.time()
+        try:
+            self.dev.start(gen)
+        except Exception:
+            return False
+        return True
+
+    def _make_gen(self, path, start=0):
         def gen():
-            inner = miniaudio.stream_file(path, frames_to_read=1024)
+            inner = miniaudio.stream_file(path, frames_to_read=1024,
+                                          seek_frame=int(start))
             next(inner)                       # 预热，之后才能 send(帧数)
             n = None
             while True:
@@ -406,8 +446,8 @@ class SimpleDownloaderGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("网易云音乐下载器")
-        # 初始高度要同时容下：搜索结果 / 下载列表 / 设置 / 试听 / 按钮 / 进度条 / 状态栏
-        self.root.geometry("880x820")
+        # 初始高度要同时容下：搜索结果 / 下载列表 / 设置 / 试听 / 试听进度条 / 按钮 / 进度条 / 状态栏
+        self.root.geometry("880x848")
         self.root.minsize(720, 700)
 
         self.events = queue.Queue()
@@ -424,6 +464,8 @@ class SimpleDownloaderGUI:
         self.worker = None
         self.player = PreviewPlayer()
         self._pump_job = None
+        self._seeking = False         # 正在拖动试听进度条
+        self._seek_ts = 0.0           # 最近一次进度条交互（松手丢失时超时兜底）
         self.avatar_label = None
         self.update_info = None          # check_for_update 的结果
         self.update_thread = None
@@ -653,6 +695,21 @@ class SimpleDownloaderGUI:
         self.preview_var = tk.StringVar(value="试听: —")
         ttk.Label(prow, textvariable=self.preview_var,
                   style='Accent.TLabel').pack(side=tk.LEFT, padx=12)
+
+        # 第三行半：试听进度条 —— 拖动/点按后松手跳转
+        srow = ttk.Frame(bottom)
+        srow.pack(fill=tk.X, pady=2)
+        self.seek_var = tk.DoubleVar(value=0.0)
+        self.seek_scale = ttk.Scale(srow, from_=0.0, to=1.0,
+                                    variable=self.seek_var, state=tk.DISABLED)
+        self.seek_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.seek_time_var = tk.StringVar(value="0:00 / 0:00")
+        ttk.Label(srow, textvariable=self.seek_time_var, width=14, anchor='e',
+                  style='Muted.TLabel').pack(side=tk.LEFT)
+        self.seek_scale.bind('<ButtonPress-1>', self._on_seek_press)
+        self.seek_scale.bind('<B1-Motion>', self._on_seek_motion)
+        self.seek_scale.bind('<ButtonRelease-1>', self._on_seek_release)
+        self.root.bind('<ButtonRelease-1>', self._on_seek_release_root)
 
         # 第四行：按钮 —— 右侧对齐（右下角）
         btns = ttk.Frame(bottom)
@@ -1410,6 +1467,40 @@ class SimpleDownloaderGUI:
         except Exception:
             pass
 
+    def _on_seek_press(self, _event=None):
+        if str(self.seek_scale['state']) == tk.DISABLED:
+            return
+        self._seeking = True
+        self._seek_ts = time.time()
+
+    def _on_seek_motion(self, _event=None):
+        if self._seeking:
+            self._seek_ts = time.time()
+
+    def _on_seek_release(self, _event=None):
+        # 进度条上的松手
+        if self._seeking:
+            self._seeking = False
+            self._apply_seek()
+
+    def _on_seek_release_root(self, _event=None):
+        # 兜底：松手落在进度条以外（ttk.Scale 没有隐式 grab）
+        if self._seeking:
+            self._seeking = False
+            self._apply_seek()
+
+    def _apply_seek(self):
+        p = self.player
+        if p.state == 'idle' or not p.total():
+            return
+        try:
+            target = float(self.seek_var.get())
+        except (tk.TclError, ValueError):
+            return
+        if p.seek(target):
+            self.status_var.set(f"试听跳转到 {self._fmt_sec(target)}")
+            self._update_preview_label()
+
     def _start_playback(self, path, label, total):
         """主线程启动内嵌播放，失败则回退系统默认播放器"""
         try:
@@ -1426,24 +1517,44 @@ class SimpleDownloaderGUI:
 
     def _update_preview_label(self):
         p = self.player
+        # 拖动进度条后若松手事件丢了（如拖出窗口），超时自动恢复刷新
+        if self._seeking and time.time() - self._seek_ts > 3.0:
+            self._seeking = False
         if p.state == 'idle' or not p.label:
             if self.pause_btn['state'] != tk.DISABLED:
                 self.pause_btn.config(state=tk.DISABLED, text="⏸ 暂停")
                 self.stop_prev_btn.config(state=tk.DISABLED)
+            if str(self.seek_scale['state']) != tk.DISABLED:
+                self.seek_scale.config(state=tk.DISABLED)
+            if not self._seeking and float(self.seek_var.get()) != 0.0:
+                self.seek_var.set(0.0)
+            if self.seek_time_var.get() != "0:00 / 0:00":
+                self.seek_time_var.set("0:00 / 0:00")
             return
         self.pause_btn.config(state=tk.NORMAL,
                               text="⏸ 暂停" if p.state == 'playing' else "▶ 继续")
         self.stop_prev_btn.config(state=tk.NORMAL)
-        pos = self._fmt_sec(p.position())
-        total = self._fmt_sec(p.total())
+        pos = p.position()
+        total = p.total()
+        # 进度条：拿到总时长才允许拖动跳转
+        if total:
+            if str(self.seek_scale['state']) == tk.DISABLED:
+                self.seek_scale.config(state=tk.NORMAL)
+            if abs(float(self.seek_scale['to']) - total) > 0.5:
+                self.seek_scale.config(to=total)
+        elif str(self.seek_scale['state']) != tk.DISABLED:
+            self.seek_scale.config(state=tk.DISABLED)
+        if not self._seeking:
+            self.seek_var.set(min(pos, total) if total else pos)
+        self.seek_time_var.set(
+            f"{self._fmt_sec(pos)} / {self._fmt_sec(total) if total else '?:??'}")
         if p.ended:
             mark, extra = '✅', '播完'
         elif p.state == 'paused':
             mark, extra = '⏸', '已暂停'
         else:
             mark, extra = '▶', '试听中'
-        span = f"{pos} / {total}" if p.total() else pos
-        self.preview_var.set(f"{mark} {extra}: {p.label}  {span}")
+        self.preview_var.set(f"{mark} {extra}: {p.label}")
 
     # =========================================================
     # 手动添加 / 列表操作
